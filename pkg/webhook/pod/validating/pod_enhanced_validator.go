@@ -89,6 +89,10 @@ func InitFlags(fs *flag.FlagSet) {
 		PodEnhancedValidatorConfigName, "The name for the pod-enhanced-validator configuration.")
 	fs.DurationVar(&PodEnhancedValidatorReconcileInterval, "pod-enhanced-validator-reconcile-interval",
 		DefaultConfReconcileInterval, "The reconcile interval for the pod-enhanced-validator configuration.")
+	fs.StringVar(&DeviceAllocatedTrustedWriters, "device-allocated-admission-trusted-writers",
+		DeviceAllocatedTrustedWriters, "Comma-separated allowlist of exact UserInfo.Username values allowed to set, "+
+			"change, or remove the "+extension.AnnotationDeviceAllocated+" annotation. "+
+			"Defaults to the koord-scheduler service account in the install namespace; empty disables the check.")
 }
 
 // ValidationRule defines a single validation rule
