@@ -97,11 +97,14 @@ func (d *errorHandlerDispatcher) Error(ctx context.Context, fwk framework.Framew
 	d.dropDeletedPodFromQueue(fwk, podInfo.Pod)
 }
 
-// dropDeletedPodFromQueue removes a pod that the default handler requeued after it was deleted.
-// The default handler looks the pod up in the informer cache before AddUnschedulableIfNotPresent,
+// dropDeletedPodFromQueue removes a pod that handleSchedulingFailure requeued after it was
+// deleted. The upstream handler (pkg/scheduler/schedule_one.go, k8s.io/kubernetes as vendored
+// here) looks the pod up in the informer cache and only then calls AddUnschedulableIfNotPresent,
 // so a Delete event handled in between leaves the deleted pod in unschedulablePods with nothing
 // left to remove it. The informer store drops the pod before delete handlers run, so a pod that
-// is missing from the lister here was either already removed from the queue or leaked by that race.
+// is missing from the lister here was either already removed from the queue (the Delete below is
+// then a no-op) or leaked by that race. That Delete also clears the nominated-pod entry, which
+// the upstream handler adds unconditionally. Remove this once the upstream window is closed.
 func (d *errorHandlerDispatcher) dropDeletedPodFromQueue(fwk framework.Framework, pod *corev1.Pod) {
 	if d.schedulingQueue == nil || fwk == nil || pod == nil || reservationutil.IsReservePod(pod) {
 		return
@@ -114,6 +117,10 @@ func (d *errorHandlerDispatcher) dropDeletedPodFromQueue(fwk framework.Framework
 	if !apierrors.IsNotFound(err) {
 		return
 	}
-	klog.V(4).InfoS("Pod was deleted while handling scheduling failure, removing it from the scheduling queue", "pod", klog.KObj(pod))
+	// Delete resolves the pod by namespace/name without comparing UIDs, so it would also drop a
+	// pod recreated under the same name. That cannot happen here: the informer store is updated
+	// before the queue, so a recreated pod that is already queued is also visible to the lister
+	// above and we return early.
+	klog.V(4).InfoS("Pod is gone from the informer cache, dropping any stale queue entry", "pod", klog.KObj(pod))
 	d.schedulingQueue.Delete(pod)
 }

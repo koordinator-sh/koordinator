@@ -233,6 +233,7 @@ func TestErrorHandlerDispatcherDropsDeletedPod(t *testing.T) {
 		name          string
 		pod           *corev1.Pod
 		inInformer    bool
+		noInformer    bool
 		wantInUnsched bool
 	}{
 		{
@@ -253,11 +254,24 @@ func TestErrorHandlerDispatcherDropsDeletedPod(t *testing.T) {
 			inInformer:    false,
 			wantInUnsched: true,
 		},
+		{
+			name:          "framework without an informer factory leaves the pod alone",
+			pod:           newPod("no-informer", false),
+			inInformer:    false,
+			noInformer:    true,
+			wantInUnsched: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fakeClient := kubefake.NewSimpleClientset()
 			sharedInformerFactory := informers.NewSharedInformerFactory(fakeClient, 0)
+			opts := []frameworkruntime.Option{
+				frameworkruntime.WithClientSet(fakeClient),
+			}
+			if !tt.noInformer {
+				opts = append(opts, frameworkruntime.WithInformerFactory(sharedInformerFactory))
+			}
 			fh, err := schedulertesting.NewFramework(
 				context.TODO(),
 				[]schedulertesting.RegisterPluginFunc{
@@ -265,8 +279,7 @@ func TestErrorHandlerDispatcherDropsDeletedPod(t *testing.T) {
 					schedulertesting.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
 				},
 				"koord-scheduler",
-				frameworkruntime.WithClientSet(fakeClient),
-				frameworkruntime.WithInformerFactory(sharedInformerFactory),
+				opts...,
 			)
 			assert.NoError(t, err)
 			if tt.inInformer {
