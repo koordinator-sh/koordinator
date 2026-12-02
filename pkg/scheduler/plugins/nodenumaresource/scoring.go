@@ -160,12 +160,15 @@ func (p *Plugin) calculateAllocatableAndRequested(
 
 	topologyOptions := resourceOptions.topologyOptions
 
+	var numaNodes []int
 	if len(podAllocation.NUMANodeResources) > 0 {
 		totalAllocatable := corev1.ResourceList{}
 		totalRequested := corev1.ResourceList{}
 
 		_, allocatedByNode := nodeAllocation.getAvailableNUMANodeResources(topologyOptions, resourceOptions.reusableResources)
+		numaNodes = make([]int, 0, len(podAllocation.NUMANodeResources))
 		for _, v := range podAllocation.NUMANodeResources {
+			numaNodes = append(numaNodes, v.Node)
 			if allocated := allocatedByNode[v.Node]; len(allocated) > 0 {
 				util.AddResourceList(totalRequested, allocated)
 			}
@@ -190,7 +193,12 @@ func (p *Plugin) calculateAllocatableAndRequested(
 	if !podAllocation.CPUSet.IsEmpty() {
 		preferred := resourceOptions.preferredCPUs.Difference(podAllocation.CPUSet)
 		_, allocatedCPUSets := nodeAllocation.getAvailableCPUs(topologyOptions.CPUTopology, topologyOptions.MaxRefCount, topologyOptions.ReservedCPUs, preferred)
-		cpus := allocatedCPUSets.CPUs().Size()
+		var cpus int
+		if len(numaNodes) > 0 {
+			cpus = allocatedCPUSets.CPUsInNUMANodes(numaNodes...).Size()
+		} else {
+			cpus = allocatedCPUSets.CPUs().Size()
+		}
 		requested.MilliCPU = extension.Amplify(int64(cpus*1000), topologyOptions.AmplificationRatios[corev1.ResourceCPU])
 	}
 	return
