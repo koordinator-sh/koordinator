@@ -7,7 +7,7 @@ reviewers:
   - "@ZiMengSheng"
   - "@KunWuLuan"
 creation-date: 2026-11-23
-last-updated: 2026-11-25
+last-updated: 2026-12-02
 status: provisional
 ---
 
@@ -132,6 +132,7 @@ The lookup has four steps. The first three only read memory and the snapshot; th
   [4] Does A pass Filter?
   │     no  ──► fall back to full scheduling in the same cycle;
   │             A stays in the cache unless the full cycle records a new ranking
+  │             or a pod of the class fails scheduling or binding
   │     yes
   ▼
   hit: the PreFilterResult narrows to {A}
@@ -147,7 +148,9 @@ After a full cycle that scored successfully, `RecordScoreResult` takes the top `
 
 #### Cache Management
 
-The cache lives in the scheduler process, one per profile. It is read and written only inside the scheduling cycle, which runs serially, so no lock is needed.
+The cache lives in the scheduler process, one per profile. It is guarded by a `sync.Mutex`: the scheduling cycle still runs serially, but the failure handler below is also called from the binding goroutine when binding fails, and the inline batch scheduling engine calls `Reserve` concurrently per node. The normal path is uncontended.
+
+The plugin registers a post error handler through `ExtendedHandle.RegisterErrorHandlerFilters`. Whenever a pod of the class fails scheduling or binding, the handler deletes the whole cache entry of the class. Dropping the whole entry instead of only the head node is deliberate: when even a full scheduling cycle finds no feasible node, the rest of the ranking has gone stale too, and deleting too much costs only one normal full scheduling cycle for the next pod.
 
 ```
   key (namespace/hash)      cacheEntry
@@ -195,6 +198,8 @@ type ScoreResultRecorder interface {
 }
 ```
 
+The callback is invoked in frameworkext's `RunScorePlugins` override right after the upstream `RunScorePlugins` returns, which is the only place in frameworkext that sees the final total score; `debugScores` reads the same result there. The scores handed to `RecordScoreResult` have been through every plugin's `NormalizeScore` and multiplied by the plugin weights, so a plugin that reverses scores in normalization, such as Coscheduling, is already accounted for. The callback cannot live in `NormalizeScore`, which is called per plugin and only sees that plugin's own score column. It takes effect only when the plugin is enabled in a profile, since a plugin outside the profile is never instantiated and thus never registered.
+
 ### Comparison with Upstream OpportunisticBatching
 
 The upstream [KEP-5598 OpportunisticBatching](https://github.com/kubernetes/enhancements/tree/master/keps/sig-scheduling/5598-opportunistic-batching) also reuses the node ranking of the previous pod of the same kind. It has been Beta and on by default since 1.35. Koordinator's Kubernetes baseline is v1.35.6, so the table also lists the 1.37 implementation:
@@ -204,7 +209,7 @@ The upstream [KEP-5598 OpportunisticBatching](https://github.com/kubernetes/enha
 | Equivalence class | Pod signature assembled from each plugin's `SignPod`. A signature is produced only when every PreFilter, Filter, PreScore and Score plugin implements `SignPlugin` and no extender is configured | Same as v1.35 | namespace + the `sandbox-template-hash` label. Applies as soon as the pod carries the label |
 | Cache granularity | One per profile; pods with the same signature must be scheduled consecutively | Same as v1.35 | One per equivalence class; classes may be scheduled interleaved |
 | Taking a node on a hit | Drops the whole cache entry when the last chosen node can still host the pod | Rescores the last chosen node and puts it back into the candidate list when it can still host the pod | A cached node is removed once it is used, so the next pod takes the next node in the ranking |
-| Invalidation | Last cycle failed, signature differs, non-consecutive cycle, older than 500ms, last chosen node missing or still able to host the pod | Last cycle failed, pod has NominatedNodeName, signature differs, non-consecutive cycle, older than 500ms, last chosen or cached node missing, rescoring failed | Older than cacheTTL (500ms by default), head node deleted, node updated, or head node not in the PreFilterResult |
+| Invalidation | Last cycle failed, signature differs, non-consecutive cycle, older than 500ms, last chosen node missing or still able to host the pod | Last cycle failed, pod has NominatedNodeName, signature differs, non-consecutive cycle, older than 500ms, last chosen or cached node missing, rescoring failed | Older than cacheTTL (500ms by default), head node deleted, node updated, head node not in the PreFilterResult, or a pod of the class fails scheduling or binding |
 | Validation on a hit | Runs Filter on the hinted node and falls back to full scheduling if it fails | Same as v1.35 | Same, except that a hinted node rejected by Filter stays in the cache, while upstream has already popped it. Unlike a signature, the template label does not guarantee the same Filter result for every pod of the class |
 
 The upstream feature cannot be used for sandboxes as it stands:
@@ -265,6 +270,7 @@ Arguments:
 - The node is not necessarily the best: scheduling of other pods within cacheTTL changes node state, and the caches of different equivalence classes are not synchronized (see [Cache Management](#cache-management)). Filter only guarantees the node is feasible, not that it is still the best.
 - Fallback cost: when nodes change frequently the hit rate drops, every miss adds one single-node Filter, and the worst case degrades to full scheduling.
 - Label misuse: different templates that share a hash share a ranking. Filter still checks feasibility, but the scoring preference may not match, so platforms should generate the label per template.
+- Scheduler extenders disable the plugin: like the upstream OpportunisticBatching, `PreFilter` returns Skip when the profile configures scheduler extenders. A filtering extender could otherwise reject the hinted node without a fallback to full scheduling, and extender scores are not part of the cached ranking.
 - The cache lives in memory only: after a scheduler restart or a leader change pods are scheduled fully again, which does not affect correctness.
 
 ## Alternatives
@@ -272,7 +278,7 @@ Arguments:
 - Use the upstream OpportunisticBatching directly: the plugin signature and multi-pod-per-node limits have to be solved first, see [the comparison above](#comparison-with-upstream-opportunisticbatching).
 - Override the upstream `GetNodeHint` / `StoreScheduleResults`: a smaller change, but it alters the semantics of upstream batching and adds maintenance cost on later upgrades.
 - Port the v1.37 rescoring: v1.35.6 lacks `RunRawScorePlugins` and `NodePluginScores.RawScores`; revisit after the Kubernetes baseline is upgraded.
-- A background goroutine that periodically evicts expired entries: eviction does not affect correctness, since `hintable` checks the TTL on every call. A periodic sweep would make the cache concurrently accessed, so the hot paths would need a lock, and it also adds goroutine lifecycle and leader-change handling. The current design evicts while writing the cache, so it only runs when there is scheduling traffic, at the cost of keeping expired entries when the scheduler is idle.
+- A background goroutine that periodically evicts expired entries: eviction does not affect correctness, since `hintable` checks the TTL on every call. A periodic sweep would not require new synchronization now that the cache is guarded by a mutex (see [Cache Management](#cache-management)), but it adds goroutine lifecycle and leader-change handling. The current design evicts while writing the cache, so it only runs when there is scheduling traffic, at the cost of keeping expired entries when the scheduler is idle.
 
 ## Upgrade Strategy
 

@@ -169,6 +169,8 @@ type PreferNodesPlugin interface {
 }
 
 // ScoreResultRecorder is notified with the node scores after the Score phase succeeds.
+// The scores are normalized (NormalizeScore) and multiplied by the plugin weights, so
+// TotalScore is directly comparable across nodes.
 // The scheduler reorders the scores afterwards, so they must not be retained or modified.
 type ScoreResultRecorder interface {
 	fwktype.Plugin

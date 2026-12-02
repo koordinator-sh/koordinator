@@ -705,6 +705,101 @@ func Test_frameworkExtenderImpl_RunScorePlugins(t *testing.T) {
 	}
 }
 
+// testScoreRecorder is a ScorePlugin that also implements ScoreResultRecorder.
+type testScoreRecorder struct {
+	name  string
+	calls [][]fwktype.NodePluginScores
+}
+
+func (r *testScoreRecorder) Name() string { return r.name }
+
+func (r *testScoreRecorder) Score(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ fwktype.NodeInfo) (int64, *fwktype.Status) {
+	return 0, nil
+}
+
+func (r *testScoreRecorder) ScoreExtensions() fwktype.ScoreExtensions { return nil }
+
+func (r *testScoreRecorder) RecordScoreResult(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, scores []fwktype.NodePluginScores) {
+	r.calls = append(r.calls, scores)
+}
+
+// failingScorePlugin fails the Score phase.
+type failingScorePlugin struct{ name string }
+
+func (f *failingScorePlugin) Name() string { return f.name }
+
+func (f *failingScorePlugin) Score(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ fwktype.NodeInfo) (int64, *fwktype.Status) {
+	return 0, fwktype.NewStatus(fwktype.Error, "score failed")
+}
+
+func (f *failingScorePlugin) ScoreExtensions() fwktype.ScoreExtensions { return nil }
+
+func Test_frameworkExtenderImpl_RunScorePlugins_ScoreResultRecorder(t *testing.T) {
+	tests := []struct {
+		name       string
+		scoreFails bool
+		wantCalls  int
+	}{
+		{
+			name:      "score success calls the recorder",
+			wantCalls: 1,
+		},
+		{
+			name:       "score failure skips the recorder",
+			scoreFails: true,
+			wantCalls:  0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			koordClientSet := koordfake.NewSimpleClientset()
+			koordSharedInformerFactory := koordinatorinformers.NewSharedInformerFactory(koordClientSet, 0)
+			extenderFactory, err := NewFrameworkExtenderFactory(
+				WithServicesEngine(services.NewEngine(gin.New())),
+				WithKoordinatorClientSet(koordClientSet),
+				WithKoordinatorSharedInformerFactory(koordSharedInformerFactory),
+			)
+			assert.NoError(t, err)
+			recorder := &testScoreRecorder{name: "TestRecorder"}
+			registeredPlugins := []schedulertesting.RegisterPluginFunc{
+				schedulertesting.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				schedulertesting.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				schedulertesting.RegisterScorePlugin(recorder.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+					return recorder, nil
+				}), 1),
+			}
+			if tt.scoreFails {
+				failPl := &failingScorePlugin{name: "FailingScore"}
+				registeredPlugins = append(registeredPlugins,
+					schedulertesting.RegisterScorePlugin(failPl.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+						return failPl, nil
+					}), 1))
+			}
+			fakeClient := kubefake.NewSimpleClientset()
+			sharedInformerFactory := informers.NewSharedInformerFactory(fakeClient, 0)
+			fh, err := schedulertesting.NewFramework(
+				context.TODO(),
+				registeredPlugins,
+				"koord-scheduler",
+				frameworkruntime.WithClientSet(fakeClient),
+				frameworkruntime.WithInformerFactory(sharedInformerFactory),
+			)
+			assert.NoError(t, err)
+			frameworkExtender := extenderFactory.NewFrameworkExtender(fh)
+			frameworkExtender.SetConfiguredPlugins(fh.ListPlugins())
+
+			ni := framework.NewNodeInfo()
+			ni.SetNode(&corev1.Node{})
+			_, status := frameworkExtender.RunScorePlugins(context.TODO(), framework.NewCycleState(), &corev1.Pod{}, []fwktype.NodeInfo{ni})
+			assert.Equal(t, !tt.scoreFails, status.IsSuccess())
+			assert.Len(t, recorder.calls, tt.wantCalls)
+			if tt.wantCalls > 0 {
+				assert.Len(t, recorder.calls[0], 1)
+			}
+		})
+	}
+}
+
 type fakeMetricsRecorder struct{}
 
 func (f *fakeMetricsRecorder) ObservePluginDurationAsync(extensionPoint, plugin, status string, duration float64) {

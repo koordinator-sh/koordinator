@@ -18,20 +18,32 @@ package sandboxequivalence
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	fwktype "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
+	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
+	schedulermetrics "k8s.io/kubernetes/pkg/scheduler/metrics"
+	schedulertesting "k8s.io/kubernetes/pkg/scheduler/testing/framework"
 	"k8s.io/utils/ptr"
 
 	"github.com/koordinator-sh/koordinator/apis/extension"
+	koordfake "github.com/koordinator-sh/koordinator/pkg/client/clientset/versioned/fake"
+	koordinatorinformers "github.com/koordinator-sh/koordinator/pkg/client/informers/externalversions"
 	"github.com/koordinator-sh/koordinator/pkg/scheduler/apis/config"
 	configv1 "github.com/koordinator-sh/koordinator/pkg/scheduler/apis/config/v1"
+	"github.com/koordinator-sh/koordinator/pkg/scheduler/frameworkext"
 )
 
 // buildArgs builds the plugin args from the given v1 args via the v1 defaulting and conversion.
@@ -89,7 +101,7 @@ func TestPlugin_PreFilter(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pl, err := New(context.TODO(), buildArgs(t, tt.v1Args), nil)
+			pl, err := New(context.TODO(), buildArgs(t, tt.v1Args), &testHandle{})
 			assert.NoError(t, err)
 			p := pl.(*Plugin)
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod-1", Labels: tt.labels}}
@@ -101,6 +113,24 @@ func TestPlugin_PreFilter(t *testing.T) {
 			assert.Equal(t, tt.wantKey, getCacheKey(cycleState))
 		})
 	}
+}
+
+func TestPlugin_PreFilter_WithExtenders(t *testing.T) {
+	pl, err := New(context.TODO(), buildArgs(t, configv1.SandboxEquivalenceArgs{}), &testHandle{extenders: []fwktype.Extender{nil}})
+	assert.NoError(t, err)
+	p := pl.(*Plugin)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-1",
+			Labels:    map[string]string{extension.LabelSandboxTemplateHash: "template-1"},
+		},
+	}
+	cycleState := framework.NewCycleState()
+	result, status := p.PreFilter(context.TODO(), cycleState, pod, nil)
+	assert.Nil(t, result)
+	assert.Equal(t, fwktype.Skip, status.Code())
+	assert.Empty(t, getCacheKey(cycleState))
 }
 
 func TestNew_InvalidTemplateHashLabel(t *testing.T) {
@@ -131,11 +161,16 @@ func TestPlugin_RecordScoreResult_WithoutEquivalenceClass(t *testing.T) {
 // testHandle serves the snapshot reads of the plugin.
 type testHandle struct {
 	fwktype.Handle
-	snapshot fwktype.SharedLister
+	snapshot  fwktype.SharedLister
+	extenders []fwktype.Extender
 }
 
 func (h *testHandle) SnapshotSharedLister() fwktype.SharedLister {
 	return h.snapshot
+}
+
+func (h *testHandle) Extenders() []fwktype.Extender {
+	return h.extenders
 }
 
 func TestPlugin_PreferNodes(t *testing.T) {
@@ -217,4 +252,224 @@ func TestPlugin_PreferNodes(t *testing.T) {
 			assert.Equal(t, tt.wantNodes, gotNodes)
 		})
 	}
+}
+
+// testExtendedHandle captures the PostErrorHandlerFilter registered by New().
+type testExtendedHandle struct {
+	frameworkext.ExtendedHandle
+	snapshot   fwktype.SharedLister
+	postFilter frameworkext.PostErrorHandlerFilter
+}
+
+func (h *testExtendedHandle) SnapshotSharedLister() fwktype.SharedLister {
+	return h.snapshot
+}
+
+func (h *testExtendedHandle) Extenders() []fwktype.Extender {
+	return nil
+}
+
+func (h *testExtendedHandle) RegisterErrorHandlerFilters(_ frameworkext.PreErrorHandlerFilter, postFilter frameworkext.PostErrorHandlerFilter) {
+	h.postFilter = postFilter
+}
+
+func TestPlugin_OnSchedulingFailure(t *testing.T) {
+	ctx := context.TODO()
+	nodes := []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-1", ResourceVersion: "1"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-2", ResourceVersion: "1"}},
+	}
+	handle := &testExtendedHandle{snapshot: cache.NewSnapshot(nil, nodes)}
+	pl, err := New(ctx, buildArgs(t, configv1.SandboxEquivalenceArgs{}), handle)
+	assert.NoError(t, err)
+	p := pl.(*Plugin)
+	assert.NotNil(t, handle.postFilter, "New should register the failure handler")
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-1",
+			Labels:    map[string]string{extension.LabelSandboxTemplateHash: "template-1"},
+		},
+	}
+	cycleState := framework.NewCycleState()
+	_, status := p.PreFilter(ctx, cycleState, pod, nil)
+	assert.True(t, status.IsSuccess())
+	p.RecordScoreResult(ctx, cycleState, pod, []fwktype.NodePluginScores{
+		{Name: "node-1", TotalScore: 30}, {Name: "node-2", TotalScore: 20},
+	})
+	assert.Len(t, p.equivalenceCache, 1)
+
+	podInfo, err := framework.NewPodInfo(pod)
+	assert.NoError(t, err)
+	result := handle.postFilter(ctx, nil, &framework.QueuedPodInfo{PodInfo: podInfo}, nil, nil, time.Now())
+	assert.False(t, result, "must not intercept other error handlers")
+	assert.Empty(t, p.equivalenceCache, "failure must drop the whole entry")
+}
+
+func TestPlugin_OnSchedulingFailure_NoEquivalenceClass(t *testing.T) {
+	ctx := context.TODO()
+	handle := &testExtendedHandle{snapshot: cache.NewSnapshot(nil, nil)}
+	pl, err := New(ctx, buildArgs(t, configv1.SandboxEquivalenceArgs{}), handle)
+	assert.NoError(t, err)
+	p := pl.(*Plugin)
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod-1"}}
+	podInfo, err := framework.NewPodInfo(pod)
+	assert.NoError(t, err)
+	result := handle.postFilter(ctx, nil, &framework.QueuedPodInfo{PodInfo: podInfo}, nil, nil, time.Now())
+	assert.False(t, result)
+	assert.Empty(t, p.equivalenceCache)
+}
+
+// reverseScorePlugin returns raw scores per node and reverses them in NormalizeScore,
+// so the normalized order is the opposite of the raw order.
+type reverseScorePlugin struct {
+	name   string
+	scores map[string]int64
+}
+
+func (r *reverseScorePlugin) Name() string { return r.name }
+
+func (r *reverseScorePlugin) Score(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, nodeInfo fwktype.NodeInfo) (int64, *fwktype.Status) {
+	return r.scores[nodeInfo.Node().Name], nil
+}
+
+func (r *reverseScorePlugin) ScoreExtensions() fwktype.ScoreExtensions { return r }
+
+func (r *reverseScorePlugin) NormalizeScore(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, scores fwktype.NodeScoreList) *fwktype.Status {
+	for i := range scores {
+		scores[i].Score = fwktype.MaxNodeScore - scores[i].Score
+	}
+	return nil
+}
+
+func cachedNodeNames(nodes []cachedNode) []string {
+	names := make([]string, len(nodes))
+	for i, n := range nodes {
+		names[i] = n.name
+	}
+	return names
+}
+
+func TestPlugin_RecordScoreResult_ReceivesNormalizedScores(t *testing.T) {
+	schedulermetrics.Register()
+	ctx := context.TODO()
+	var p *Plugin
+	koordClientSet := koordfake.NewSimpleClientset()
+	koordSharedInformerFactory := koordinatorinformers.NewSharedInformerFactory(koordClientSet, 0)
+	extenderFactory, err := frameworkext.NewFrameworkExtenderFactory(
+		frameworkext.WithKoordinatorClientSet(koordClientSet),
+		frameworkext.WithKoordinatorSharedInformerFactory(koordSharedInformerFactory),
+	)
+	assert.NoError(t, err)
+
+	reversePl := &reverseScorePlugin{
+		name:   "ReverseScore",
+		scores: map[string]int64{"node-a": 10, "node-b": 20, "node-c": 30},
+	}
+	registeredPlugins := []schedulertesting.RegisterPluginFunc{
+		schedulertesting.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		schedulertesting.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+		schedulertesting.RegisterPreFilterPlugin(Name, frameworkext.PluginFactoryProxy(extenderFactory, func(ctx context.Context, _ runtime.Object, handle fwktype.Handle) (fwktype.Plugin, error) {
+			pl, err := New(ctx, buildArgs(t, configv1.SandboxEquivalenceArgs{}), handle)
+			if err != nil {
+				return nil, err
+			}
+			p = pl.(*Plugin)
+			return pl, nil
+		})),
+		schedulertesting.RegisterScorePlugin(reversePl.name, frameworkext.PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+			return reversePl, nil
+		}), 1),
+	}
+	nodeObjs := []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-a", ResourceVersion: "1"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-b", ResourceVersion: "1"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-c", ResourceVersion: "1"}},
+	}
+	fakeClient := kubefake.NewSimpleClientset()
+	sharedInformerFactory := informers.NewSharedInformerFactory(fakeClient, 0)
+	fh, err := schedulertesting.NewFramework(ctx, registeredPlugins, "koord-scheduler",
+		frameworkruntime.WithClientSet(fakeClient),
+		frameworkruntime.WithInformerFactory(sharedInformerFactory),
+		frameworkruntime.WithSnapshotSharedLister(cache.NewSnapshot(nil, nodeObjs)),
+	)
+	assert.NoError(t, err)
+	assert.NotNil(t, p, "SandboxEquivalence must be instantiated via PluginFactoryProxy")
+
+	frameworkExtender := extenderFactory.NewFrameworkExtender(fh)
+	frameworkExtender.SetConfiguredPlugins(fh.ListPlugins())
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-1",
+			Labels:    map[string]string{extension.LabelSandboxTemplateHash: "template-1"},
+		},
+	}
+	cycleState := framework.NewCycleState()
+	_, status := p.PreFilter(ctx, cycleState, pod, nil)
+	assert.True(t, status.IsSuccess())
+
+	var nodeInfos []fwktype.NodeInfo
+	for _, node := range nodeObjs {
+		ni := framework.NewNodeInfo()
+		ni.SetNode(node)
+		nodeInfos = append(nodeInfos, ni)
+	}
+
+	_, status = frameworkExtender.RunScorePlugins(ctx, cycleState, pod, nodeInfos)
+	assert.True(t, status.IsSuccess())
+
+	// Raw scores: node-a=10, node-b=20, node-c=30. NormalizeScore reverses to 90/80/70,
+	// so the cache order must be node-a, node-b, node-c — not the raw order node-c, node-b, node-a.
+	entry := p.equivalenceCache["default/template-1"]
+	assert.NotNil(t, entry)
+	assert.Equal(t, []string{"node-a", "node-b", "node-c"}, cachedNodeNames(entry.nodes))
+}
+
+func TestPlugin_ConcurrentCacheAccess(t *testing.T) {
+	ctx := context.TODO()
+	nodes := []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-1", ResourceVersion: "1"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-2", ResourceVersion: "1"}},
+	}
+	handle := &testExtendedHandle{snapshot: cache.NewSnapshot(nil, nodes)}
+	pl, err := New(ctx, buildArgs(t, configv1.SandboxEquivalenceArgs{}), handle)
+	assert.NoError(t, err)
+	p := pl.(*Plugin)
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-1",
+			Labels:    map[string]string{extension.LabelSandboxTemplateHash: "template-1"},
+		},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			cs := framework.NewCycleState()
+			p.PreFilter(ctx, cs, pod, nil)
+			p.RecordScoreResult(ctx, cs, pod, []fwktype.NodePluginScores{
+				{Name: "node-1", TotalScore: 30}, {Name: "node-2", TotalScore: 20},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			cs := framework.NewCycleState()
+			p.PreFilter(ctx, cs, pod, nil)
+			p.Reserve(ctx, cs, pod, "node-1")
+		}()
+		go func() {
+			defer wg.Done()
+			podInfo, _ := framework.NewPodInfo(pod)
+			p.onSchedulingFailure(ctx, nil, &framework.QueuedPodInfo{PodInfo: podInfo}, nil, nil, time.Now())
+		}()
+	}
+	wg.Wait()
 }

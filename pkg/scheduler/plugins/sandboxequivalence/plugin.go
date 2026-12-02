@@ -22,11 +22,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	fwktype "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 
 	"github.com/koordinator-sh/koordinator/pkg/scheduler/apis/config"
 	"github.com/koordinator-sh/koordinator/pkg/scheduler/apis/config/validation"
@@ -69,8 +71,9 @@ type Plugin struct {
 	cacheTTL time.Duration
 	// templateHashLabel is the pod label that identifies the equivalence class of a pod.
 	templateHashLabel string
-	// equivalenceCache maps the key of an equivalence class to its cache entry. It is only accessed in
-	// the scheduling cycle, which runs serially.
+
+	mu sync.Mutex
+	// equivalenceCache maps the key of an equivalence class to its cache entry.
 	equivalenceCache map[string]*cacheEntry
 }
 
@@ -114,21 +117,28 @@ func New(_ context.Context, args runtime.Object, handle fwktype.Handle) (fwktype
 	if err := validation.ValidateSandboxEquivalenceArgs(nil, pluginArgs); err != nil {
 		return nil, err
 	}
-	return &Plugin{
+	p := &Plugin{
 		handle:            handle,
 		maxCachedNodes:    int(pluginArgs.MaxCachedNodes),
 		cacheTTL:          pluginArgs.CacheTTL.Duration,
 		templateHashLabel: pluginArgs.TemplateHashLabel,
 		equivalenceCache:  map[string]*cacheEntry{},
-	}, nil
+	}
+	if extHandle, ok := handle.(frameworkext.ExtendedHandle); ok {
+		extHandle.RegisterErrorHandlerFilters(nil, p.onSchedulingFailure)
+	}
+	return p, nil
 }
 
 func (p *Plugin) Name() string {
 	return Name
 }
 
-// PreFilter records the equivalence class of the pod for the later phases. Pods without one are skipped.
+// PreFilter records the equivalence class of the pod for the later phases.
 func (p *Plugin) PreFilter(_ context.Context, cycleState fwktype.CycleState, pod *corev1.Pod, _ []fwktype.NodeInfo) (*fwktype.PreFilterResult, *fwktype.Status) {
+	if len(p.handle.Extenders()) > 0 {
+		return nil, fwktype.NewStatus(fwktype.Skip)
+	}
 	key := p.cacheKey(pod)
 	if key == "" {
 		return nil, fwktype.NewStatus(fwktype.Skip)
@@ -154,6 +164,8 @@ func (p *Plugin) PreferNodes(_ context.Context, cycleState fwktype.CycleState, p
 		return nil, fwktype.NewStatus(fwktype.Skip)
 	}
 	key := getCacheKey(cycleState)
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	entry := p.equivalenceCache[key]
 	if entry == nil {
 		return nil, fwktype.NewStatus(fwktype.Skip)
@@ -181,6 +193,17 @@ func (p *Plugin) hintable(entry *cacheEntry, result *fwktype.PreFilterResult) bo
 	return nodeInfo.Node().ResourceVersion == head.resourceVersion
 }
 
+// onSchedulingFailure drops the class's cache entry when a pod fails scheduling or binding.
+// It returns false so that later post error handlers still run.
+func (p *Plugin) onSchedulingFailure(_ context.Context, _ framework.Framework, podInfo *framework.QueuedPodInfo, _ *fwktype.Status, _ *fwktype.NominatingInfo, _ time.Time) bool {
+	if key := p.cacheKey(podInfo.Pod); key != "" {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.equivalenceCache, key)
+	}
+	return false
+}
+
 // RecordScoreResult replaces the cache entry of the pod's equivalence class with the nodes ranked by
 // a full scheduling cycle.
 func (p *Plugin) RecordScoreResult(_ context.Context, cycleState fwktype.CycleState, _ *corev1.Pod, scores []fwktype.NodePluginScores) {
@@ -203,12 +226,16 @@ func (p *Plugin) RecordScoreResult(_ context.Context, cycleState fwktype.CycleSt
 		nodes = append(nodes, cachedNode{name: score.Name, resourceVersion: nodeInfo.Node().ResourceVersion})
 	}
 	// Entries of classes that no longer schedule pods are only dropped here.
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	maps.DeleteFunc(p.equivalenceCache, func(_ string, e *cacheEntry) bool { return time.Since(e.storedAt) > p.cacheTTL })
 	p.equivalenceCache[key] = &cacheEntry{nodes: nodes, storedAt: time.Now()}
 }
 
 // Reserve takes the chosen node out of the cache entry, so that a later pod of the class is not handed it again.
 func (p *Plugin) Reserve(_ context.Context, cycleState fwktype.CycleState, _ *corev1.Pod, nodeName string) *fwktype.Status {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if entry := p.equivalenceCache[getCacheKey(cycleState)]; entry != nil {
 		entry.nodes = slices.DeleteFunc(entry.nodes, func(n cachedNode) bool { return n.name == nodeName })
 	}
