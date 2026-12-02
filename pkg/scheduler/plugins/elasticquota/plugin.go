@@ -181,12 +181,7 @@ func New(ctx context.Context, args runtime.Object, handle fwktype.Handle) (fwkty
 	elasticQuota.createRootQuotaIfNotPresent()
 	elasticQuota.createSystemQuotaIfNotPresent()
 	elasticQuota.createDefaultQuotaIfNotPresent()
-	_, err = frameworkexthelper.ForceSyncFromInformerWithReplace(ctx.Done(), scheSharedInformerFactory, informer, cache.ResourceEventHandlerFuncs{
-		AddFunc:    elasticQuota.OnQuotaAdd,
-		UpdateFunc: elasticQuota.OnQuotaUpdate,
-		DeleteFunc: elasticQuota.OnQuotaDelete,
-	}, elasticQuota.ReplaceQuotas)
-	if err != nil {
+	if err := elasticQuota.registerQuotaEventHandler(ctx); err != nil {
 		return nil, err
 	}
 	nodeInformer := handle.SharedInformerFactory().Core().V1().Nodes().Informer()
