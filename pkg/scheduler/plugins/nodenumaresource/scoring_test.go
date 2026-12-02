@@ -1255,3 +1255,87 @@ func TestNUMANodeScoreMultiNodeRankingNotSkewedByOtherNUMA(t *testing.T) {
 	assert.Equal(t, int64(50), scores["node-b"])
 	assert.Greater(t, scores["node-a"], scores["node-b"])
 }
+
+func TestNUMANodeScoreNodeWideAllocatedCPUsWhenNoNUMANodeResources(t *testing.T) {
+	node := st.MakeNode().Name("test-node-best-effort").
+		Capacity(map[corev1.ResourceName]string{"cpu": "16", "memory": "32Gi"}).
+		Label(apiext.LabelNUMATopologyPolicy, string(apiext.NUMATopologyPolicyBestEffort)).
+		Obj()
+
+	suit := newPluginTestSuit(t, nil, []*corev1.Node{node})
+	suit.nodeNUMAResourceArgs.ScoringStrategy = &schedulerconfig.ScoringStrategy{
+		Type:      schedulerconfig.LeastAllocated,
+		Resources: defaultResources,
+	}
+	p, err := suit.proxyNew(context.TODO(), suit.nodeNUMAResourceArgs, suit.Handle)
+	assert.NoError(t, err)
+	pl := p.(*Plugin)
+
+	cpuTopology := buildCPUTopologyForTest(2, 1, 4, 2)
+	pl.topologyOptionsManager.UpdateTopologyOptions(node.Name, func(options *TopologyOptions) {
+		options.CPUTopology = cpuTopology
+		for i := 0; i < 2; i++ {
+			options.NUMANodeResources = append(options.NUMANodeResources, NUMANodeResource{
+				Node: i,
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("8"),
+					corev1.ResourceMemory: resource.MustParse("16Gi"),
+				},
+			})
+		}
+	})
+
+	// Leave only 2 CPUs free on NUMA 0 and 2 CPUs free on NUMA 1, so a 4-CPU LSR pod
+	// under BestEffort falls back to a nil NUMANodeAffinity (node-wide CPUSet allocation).
+	pl.resourceManager.Update(node.Name, &PodAllocation{
+		UID:       "be-numa0",
+		Namespace: "default",
+		Name:      "be-numa0",
+		CPUSet:    cpuset.NewCPUSet(0, 1, 2, 3, 4, 5),
+		NUMANodeResources: []NUMANodeResource{{
+			Node: 0,
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("6"),
+				corev1.ResourceMemory: resource.MustParse("12Gi"),
+			},
+		}},
+	})
+	pl.resourceManager.Update(node.Name, &PodAllocation{
+		UID:       "be-numa1",
+		Namespace: "default",
+		Name:      "be-numa1",
+		CPUSet:    cpuset.NewCPUSet(8, 9, 10, 11, 12, 13),
+		NUMANodeResources: []NUMANodeResource{{
+			Node: 1,
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("6"),
+				corev1.ResourceMemory: resource.MustParse("12Gi"),
+			},
+		}},
+	})
+
+	pod := st.MakePod().
+		Label(apiext.LabelPodQoS, string(apiext.QoSLSR)).
+		Priority(apiext.PriorityProdValueMax).
+		Req(map[corev1.ResourceName]string{"cpu": "4", "memory": "8Gi"}).
+		Obj()
+
+	cycleState := framework.NewCycleState()
+	_, status := pl.PreFilter(context.TODO(), cycleState, pod, nil)
+	assert.True(t, status.IsSuccess())
+
+	nodeInfo, err := suit.Handle.SnapshotSharedLister().NodeInfos().Get(node.Name)
+	assert.NoError(t, err)
+	status = pl.Filter(context.TODO(), cycleState, pod, nodeInfo)
+	assert.True(t, status.IsSuccess())
+
+	affinity, ok := topologymanager.GetStore(cycleState).GetAffinity(node.Name)
+	assert.False(t, ok)
+	assert.Nil(t, affinity.NUMANodeAffinity)
+
+	score, status := p.(fwktype.ScorePlugin).Score(context.TODO(), cycleState, pod, nodeInfo)
+	assert.True(t, status.IsSuccess())
+	// Node-wide allocatable: 16 CPU / 32Gi. Node-wide allocated CPUs: 12 + 4 = 16 -> CPU score 0.
+	// NodeInfo.Requested memory is 0 + 8Gi -> memory score (32-8)/32*100 = 75. Total = (0+75)/2 = 37.
+	assert.Equal(t, int64(37), score)
+}
