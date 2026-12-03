@@ -65,6 +65,7 @@ type cacheEntry struct {
 // left by the class's last full scheduling cycle.
 type Plugin struct {
 	handle         fwktype.Handle
+	profileName    string
 	maxCachedNodes int
 	// cacheTTL bounds how long a cache entry is trusted, since scores also depend on inputs that do not
 	// change the node object, such as the pods on the node.
@@ -123,6 +124,9 @@ func New(_ context.Context, args runtime.Object, handle fwktype.Handle) (fwktype
 		cacheTTL:          pluginArgs.CacheTTL.Duration,
 		templateHashLabel: pluginArgs.TemplateHashLabel,
 		equivalenceCache:  map[string]*cacheEntry{},
+	}
+	if named, ok := handle.(interface{ ProfileName() string }); ok {
+		p.profileName = named.ProfileName()
 	}
 	if extHandle, ok := handle.(frameworkext.ExtendedHandle); ok {
 		extHandle.RegisterErrorHandlerFilters(nil, p.onSchedulingFailure)
@@ -195,7 +199,12 @@ func (p *Plugin) hintable(entry *cacheEntry, result *fwktype.PreFilterResult) bo
 
 // onSchedulingFailure drops the class's cache entry when a pod fails scheduling or binding.
 // It returns false so that later post error handlers still run.
-func (p *Plugin) onSchedulingFailure(_ context.Context, _ framework.Framework, podInfo *framework.QueuedPodInfo, _ *fwktype.Status, _ *fwktype.NominatingInfo, _ time.Time) bool {
+func (p *Plugin) onSchedulingFailure(_ context.Context, fwk framework.Framework, podInfo *framework.QueuedPodInfo, _ *fwktype.Status, _ *fwktype.NominatingInfo, _ time.Time) bool {
+	if p.profileName != "" && fwk != nil {
+		if failedProfile := fwk.ProfileName(); failedProfile != "" && failedProfile != p.profileName {
+			return false
+		}
+	}
 	if key := p.cacheKey(podInfo.Pod); key != "" {
 		p.mu.Lock()
 		defer p.mu.Unlock()

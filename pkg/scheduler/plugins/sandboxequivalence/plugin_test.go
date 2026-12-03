@@ -173,6 +173,10 @@ func (h *testHandle) Extenders() []fwktype.Extender {
 	return h.extenders
 }
 
+func (h *testHandle) ProfileName() string {
+	return ""
+}
+
 func TestPlugin_PreferNodes(t *testing.T) {
 	var nodes []*corev1.Node
 	for _, name := range []string{"node-1", "node-2", "node-3", "node-4"} {
@@ -257,8 +261,9 @@ func TestPlugin_PreferNodes(t *testing.T) {
 // testExtendedHandle captures the PostErrorHandlerFilter registered by New().
 type testExtendedHandle struct {
 	frameworkext.ExtendedHandle
-	snapshot   fwktype.SharedLister
-	postFilter frameworkext.PostErrorHandlerFilter
+	snapshot    fwktype.SharedLister
+	postFilter  frameworkext.PostErrorHandlerFilter
+	profileName string
 }
 
 func (h *testExtendedHandle) SnapshotSharedLister() fwktype.SharedLister {
@@ -271,6 +276,10 @@ func (h *testExtendedHandle) Extenders() []fwktype.Extender {
 
 func (h *testExtendedHandle) RegisterErrorHandlerFilters(_ frameworkext.PreErrorHandlerFilter, postFilter frameworkext.PostErrorHandlerFilter) {
 	h.postFilter = postFilter
+}
+
+func (h *testExtendedHandle) ProfileName() string {
+	return h.profileName
 }
 
 func TestPlugin_OnSchedulingFailure(t *testing.T) {
@@ -320,6 +329,60 @@ func TestPlugin_OnSchedulingFailure_NoEquivalenceClass(t *testing.T) {
 	result := handle.postFilter(ctx, nil, &framework.QueuedPodInfo{PodInfo: podInfo}, nil, nil, time.Now())
 	assert.False(t, result)
 	assert.Empty(t, p.equivalenceCache)
+}
+
+// fakeFramework implements framework.Framework with a custom ProfileName, used to simulate
+// scheduling failures originating from different profiles.
+type fakeFramework struct {
+	framework.Framework
+	profileName string
+}
+
+func (f *fakeFramework) ProfileName() string {
+	return f.profileName
+}
+
+func TestPlugin_OnSchedulingFailure_CrossProfile(t *testing.T) {
+	ctx := context.TODO()
+	nodes := []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-1", ResourceVersion: "1"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "node-2", ResourceVersion: "1"}},
+	}
+	handle := &testExtendedHandle{snapshot: cache.NewSnapshot(nil, nodes), profileName: "koord-scheduler"}
+	pl, err := New(ctx, buildArgs(t, configv1.SandboxEquivalenceArgs{}), handle)
+	assert.NoError(t, err)
+	p := pl.(*Plugin)
+	assert.Equal(t, "koord-scheduler", p.profileName)
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-1",
+			Labels:    map[string]string{extension.LabelSandboxTemplateHash: "template-1"},
+		},
+	}
+	cycleState := framework.NewCycleState()
+	_, status := p.PreFilter(ctx, cycleState, pod, nil)
+	assert.True(t, status.IsSuccess())
+	p.RecordScoreResult(ctx, cycleState, pod, []fwktype.NodePluginScores{
+		{Name: "node-1", TotalScore: 30}, {Name: "node-2", TotalScore: 20},
+	})
+	assert.Len(t, p.equivalenceCache, 1)
+
+	podInfo, err := framework.NewPodInfo(pod)
+	assert.NoError(t, err)
+
+	// A failure from another profile must not drop this profile's cache entry.
+	otherProfile := &fakeFramework{profileName: "other-scheduler"}
+	result := handle.postFilter(ctx, otherProfile, &framework.QueuedPodInfo{PodInfo: podInfo}, nil, nil, time.Now())
+	assert.False(t, result)
+	assert.Len(t, p.equivalenceCache, 1, "failure from another profile must not drop the cache entry")
+
+	// A failure from the same profile must drop the cache entry.
+	sameProfile := &fakeFramework{profileName: "koord-scheduler"}
+	result = handle.postFilter(ctx, sameProfile, &framework.QueuedPodInfo{PodInfo: podInfo}, nil, nil, time.Now())
+	assert.False(t, result)
+	assert.Empty(t, p.equivalenceCache, "failure from the same profile must drop the cache entry")
 }
 
 // reverseScorePlugin returns raw scores per node and reverses them in NormalizeScore,
