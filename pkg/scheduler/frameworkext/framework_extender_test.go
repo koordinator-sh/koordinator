@@ -705,6 +705,116 @@ func Test_frameworkExtenderImpl_RunScorePlugins(t *testing.T) {
 	}
 }
 
+// testScoreRecorder is a ScorePlugin that also implements ScoreResultRecorder.
+type testScoreRecorder struct {
+	name  string
+	score int64
+	calls [][]fwktype.NodePluginScores
+}
+
+func (r *testScoreRecorder) Name() string { return r.name }
+
+func (r *testScoreRecorder) Score(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ fwktype.NodeInfo) (int64, *fwktype.Status) {
+	return r.score, nil
+}
+
+func (r *testScoreRecorder) ScoreExtensions() fwktype.ScoreExtensions { return nil }
+
+func (r *testScoreRecorder) RecordScoreResult(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, scores []fwktype.NodePluginScores) {
+	r.calls = append(r.calls, scores)
+}
+
+// failingScorePlugin fails the Score phase.
+type failingScorePlugin struct{ name string }
+
+func (f *failingScorePlugin) Name() string { return f.name }
+
+func (f *failingScorePlugin) Score(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ fwktype.NodeInfo) (int64, *fwktype.Status) {
+	return 0, fwktype.NewStatus(fwktype.Error, "score failed")
+}
+
+func (f *failingScorePlugin) ScoreExtensions() fwktype.ScoreExtensions { return nil }
+
+func Test_frameworkExtenderImpl_RunScorePlugins_ScoreResultRecorder(t *testing.T) {
+	tests := []struct {
+		name       string
+		scoreFails bool
+		wantCalls  int
+	}{
+		{
+			name:      "score success dispatches the weighted scores to every recorder",
+			wantCalls: 1,
+		},
+		{
+			name:       "score failure skips every recorder",
+			scoreFails: true,
+			wantCalls:  0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			koordClientSet := koordfake.NewSimpleClientset()
+			koordSharedInformerFactory := koordinatorinformers.NewSharedInformerFactory(koordClientSet, 0)
+			extenderFactory, err := NewFrameworkExtenderFactory(
+				WithServicesEngine(services.NewEngine(gin.New())),
+				WithKoordinatorClientSet(koordClientSet),
+				WithKoordinatorSharedInformerFactory(koordSharedInformerFactory),
+			)
+			assert.NoError(t, err)
+			// Two recorders score 100 and 7 with weights 1 and 2, so both are notified with 100 and 14.
+			first := &testScoreRecorder{name: "Recorder-1", score: 100}
+			second := &testScoreRecorder{name: "Recorder-2", score: 7}
+			registeredPlugins := []schedulertesting.RegisterPluginFunc{
+				schedulertesting.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				schedulertesting.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				schedulertesting.RegisterScorePlugin(first.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+					return first, nil
+				}), 1),
+				schedulertesting.RegisterScorePlugin(second.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+					return second, nil
+				}), 2),
+			}
+			if tt.scoreFails {
+				failPl := &failingScorePlugin{name: "FailingScore"}
+				registeredPlugins = append(registeredPlugins,
+					schedulertesting.RegisterScorePlugin(failPl.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+						return failPl, nil
+					}), 1))
+			}
+			fakeClient := kubefake.NewSimpleClientset()
+			sharedInformerFactory := informers.NewSharedInformerFactory(fakeClient, 0)
+			fh, err := schedulertesting.NewFramework(
+				context.TODO(),
+				registeredPlugins,
+				"koord-scheduler",
+				frameworkruntime.WithClientSet(fakeClient),
+				frameworkruntime.WithInformerFactory(sharedInformerFactory),
+			)
+			assert.NoError(t, err)
+			frameworkExtender := extenderFactory.NewFrameworkExtender(fh)
+			frameworkExtender.SetConfiguredPlugins(fh.ListPlugins())
+
+			ni := framework.NewNodeInfo()
+			ni.SetNode(&corev1.Node{})
+			_, status := frameworkExtender.RunScorePlugins(context.TODO(), framework.NewCycleState(), &corev1.Pod{}, []fwktype.NodeInfo{ni})
+			assert.Equal(t, !tt.scoreFails, status.IsSuccess())
+			assert.Len(t, first.calls, tt.wantCalls)
+			assert.Len(t, second.calls, tt.wantCalls)
+			if tt.wantCalls > 0 {
+				wantScores := []fwktype.NodePluginScores{{
+					Scores: []fwktype.PluginScore{
+						{Name: first.name, Score: 100},
+						{Name: second.name, Score: 14},
+					},
+					TotalScore: 114,
+				}}
+				assert.Equal(t, wantScores, first.calls[0])
+				assert.Equal(t, wantScores, second.calls[0])
+			}
+		})
+	}
+}
+
 type fakeMetricsRecorder struct{}
 
 func (f *fakeMetricsRecorder) ObservePluginDurationAsync(extensionPoint, plugin, status string, duration float64) {
@@ -1984,6 +2094,7 @@ type TestPreferNodesPlugin struct {
 	name           string
 	preferredNodes []string
 	returnStatus   *fwktype.Status
+	called         bool
 }
 
 func (p *TestPreferNodesPlugin) Name() string {
@@ -1999,14 +2110,25 @@ func (p *TestPreferNodesPlugin) PreferNodes(ctx context.Context, cycleState fwkt
 		pod.Annotations = map[string]string{}
 	}
 	pod.Annotations["PreferNodesPlugin-called"] = p.name
+	p.called = true
 	return p.preferredNodes, p.returnStatus
+}
+
+// preFilterPlugins builds the configured plugins with the given PreFilter plugins in order.
+func preFilterPlugins(names ...string) *schedconfig.Plugins {
+	plugins := &schedconfig.Plugins{}
+	for _, name := range names {
+		plugins.PreFilter.Enabled = append(plugins.PreFilter.Enabled, schedconfig.Plugin{Name: name})
+	}
+	return plugins
 }
 
 func Test_frameworkExtenderImpl_PreferNodesPlugin_Registration(t *testing.T) {
 	tests := []struct {
-		name           string
-		plugins        []fwktype.Plugin
-		wantPluginName string
+		name             string
+		plugins          []fwktype.Plugin
+		preFilterPlugins []string
+		wantPluginNames  []string
 	}{
 		{
 			name: "register single PreferNodesPlugin",
@@ -2017,10 +2139,11 @@ func Test_frameworkExtenderImpl_PreferNodesPlugin_Registration(t *testing.T) {
 					returnStatus:   fwktype.NewStatus(fwktype.Success),
 				},
 			},
-			wantPluginName: "test-prefer-nodes-1",
+			preFilterPlugins: []string{"test-prefer-nodes-1"},
+			wantPluginNames:  []string{"test-prefer-nodes-1"},
 		},
 		{
-			name: "register multiple PreferNodesPlugin - only first one is used",
+			name: "register multiple PreferNodesPlugin - follow the PreFilter order",
 			plugins: []fwktype.Plugin{
 				&TestPreferNodesPlugin{
 					name:           "test-prefer-nodes-1",
@@ -2033,7 +2156,25 @@ func Test_frameworkExtenderImpl_PreferNodesPlugin_Registration(t *testing.T) {
 					returnStatus:   fwktype.NewStatus(fwktype.Success),
 				},
 			},
-			wantPluginName: "test-prefer-nodes-1",
+			preFilterPlugins: []string{"test-prefer-nodes-2", "test-prefer-nodes-1"},
+			wantPluginNames:  []string{"test-prefer-nodes-2", "test-prefer-nodes-1"},
+		},
+		{
+			name: "PreferNodesPlugin not enabled in PreFilter is ignored",
+			plugins: []fwktype.Plugin{
+				&TestPreferNodesPlugin{
+					name:           "test-prefer-nodes-1",
+					preferredNodes: []string{"node-1"},
+					returnStatus:   fwktype.NewStatus(fwktype.Success),
+				},
+				&TestPreferNodesPlugin{
+					name:           "test-prefer-nodes-2",
+					preferredNodes: []string{"node-2"},
+					returnStatus:   fwktype.NewStatus(fwktype.Success),
+				},
+			},
+			preFilterPlugins: []string{"test-prefer-nodes-1"},
+			wantPluginNames:  []string{"test-prefer-nodes-1"},
 		},
 	}
 
@@ -2068,10 +2209,13 @@ func Test_frameworkExtenderImpl_PreferNodesPlugin_Registration(t *testing.T) {
 			for _, pl := range tt.plugins {
 				impl.updatePlugins(pl)
 			}
+			impl.SetConfiguredPlugins(preFilterPlugins(tt.preFilterPlugins...))
 
-			// Verify only the first plugin is registered
-			assert.NotNil(t, impl.preferNodesPlugin)
-			assert.Equal(t, tt.wantPluginName, impl.preferNodesPlugin.Name())
+			var gotPluginNames []string
+			for _, pl := range impl.preferNodesPluginsEnabled {
+				gotPluginNames = append(gotPluginNames, pl.Name())
+			}
+			assert.Equal(t, tt.wantPluginNames, gotPluginNames)
 		})
 	}
 }
@@ -2188,6 +2332,7 @@ func Test_frameworkExtenderImpl_RunPreFilterPlugins_WithPreferNodes(t *testing.T
 				returnStatus:   tt.preferNodesStatus,
 			}
 			impl.updatePlugins(preferNodesPlugin)
+			impl.SetConfiguredPlugins(preFilterPlugins(preferNodesPlugin.Name()))
 
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -2217,6 +2362,101 @@ func Test_frameworkExtenderImpl_RunPreFilterPlugins_WithPreferNodes(t *testing.T
 				assert.NotNil(t, result)
 				assert.Equal(t, tt.expectResult.NodeNames, result.NodeNames)
 			}
+		})
+	}
+}
+
+func Test_frameworkExtenderImpl_RunPreFilterPlugins_WithMultiplePreferNodes(t *testing.T) {
+	tests := []struct {
+		name             string
+		first            *TestPreferNodesPlugin
+		second           *TestPreferNodesPlugin
+		wantNodes        sets.Set[string]
+		wantCode         fwktype.Code
+		wantPlugin       string
+		wantSecondCalled bool
+	}{
+		{
+			name:             "first plugin skips - the second one decides",
+			first:            &TestPreferNodesPlugin{name: "first", returnStatus: fwktype.NewStatus(fwktype.Skip)},
+			second:           &TestPreferNodesPlugin{name: "second", preferredNodes: []string{"node-2"}},
+			wantNodes:        sets.New("node-2"),
+			wantCode:         fwktype.Success,
+			wantSecondCalled: true,
+		},
+		{
+			name:      "first plugin succeeds - the second one is not called",
+			first:     &TestPreferNodesPlugin{name: "first", preferredNodes: []string{"node-1"}},
+			second:    &TestPreferNodesPlugin{name: "second", preferredNodes: []string{"node-2"}},
+			wantNodes: sets.New("node-1"),
+			wantCode:  fwktype.Success,
+		},
+		{
+			name:       "first plugin fails - abort with its name",
+			first:      &TestPreferNodesPlugin{name: "first", returnStatus: fwktype.NewStatus(fwktype.Error, "test error")},
+			second:     &TestPreferNodesPlugin{name: "second", preferredNodes: []string{"node-2"}},
+			wantCode:   fwktype.Error,
+			wantPlugin: "first",
+		},
+		{
+			name:     "preferred nodes of the first plugin fail - fall back without the second one",
+			first:    &TestPreferNodesPlugin{name: "first", preferredNodes: []string{"non-existent-node"}},
+			second:   &TestPreferNodesPlugin{name: "second", preferredNodes: []string{"node-2"}},
+			wantCode: fwktype.Success,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			koordClientSet := koordfake.NewSimpleClientset()
+			koordSharedInformerFactory := koordinatorinformers.NewSharedInformerFactory(koordClientSet, 0)
+			extenderFactory, err := NewFrameworkExtenderFactory(
+				WithKoordinatorClientSet(koordClientSet),
+				WithKoordinatorSharedInformerFactory(koordSharedInformerFactory),
+			)
+			assert.NoError(t, err)
+
+			var nodeInfos nodeInfoLister
+			for _, name := range []string{"node-1", "node-2"} {
+				ni := framework.NewNodeInfo()
+				ni.SetNode(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+				nodeInfos = append(nodeInfos, ni)
+			}
+			fakeClient := kubefake.NewSimpleClientset()
+			fh, err := schedulertesting.NewFramework(
+				context.TODO(),
+				[]schedulertesting.RegisterPluginFunc{
+					schedulertesting.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+					schedulertesting.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				},
+				"koord-scheduler",
+				frameworkruntime.WithClientSet(fakeClient),
+				frameworkruntime.WithInformerFactory(informers.NewSharedInformerFactory(fakeClient, 0)),
+				frameworkruntime.WithSnapshotSharedLister(fakeNodeInfoLister{nodeInfoLister: nodeInfos}),
+				frameworkruntime.WithPodNominator(NewFakePodNominator()),
+			)
+			assert.NoError(t, err)
+
+			impl := extenderFactory.NewFrameworkExtender(fh).(*frameworkExtenderImpl)
+			impl.updatePlugins(tt.second)
+			impl.updatePlugins(tt.first)
+			impl.SetConfiguredPlugins(preFilterPlugins(tt.first.Name(), tt.second.Name()))
+
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}}
+			result, status, _ := impl.RunPreFilterPlugins(context.TODO(), framework.NewCycleState(), pod)
+
+			assert.Equal(t, tt.wantCode, status.Code())
+			if tt.wantPlugin != "" {
+				assert.Equal(t, tt.wantPlugin, status.Plugin())
+			}
+			if tt.wantNodes != nil {
+				assert.NotNil(t, result)
+				assert.Equal(t, tt.wantNodes, result.NodeNames)
+			} else {
+				assert.Nil(t, result)
+			}
+			assert.True(t, tt.first.called)
+			assert.Equal(t, tt.wantSecondCalled, tt.second.called)
 		})
 	}
 }
