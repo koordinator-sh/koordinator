@@ -708,13 +708,14 @@ func Test_frameworkExtenderImpl_RunScorePlugins(t *testing.T) {
 // testScoreRecorder is a ScorePlugin that also implements ScoreResultRecorder.
 type testScoreRecorder struct {
 	name  string
+	score int64
 	calls [][]fwktype.NodePluginScores
 }
 
 func (r *testScoreRecorder) Name() string { return r.name }
 
 func (r *testScoreRecorder) Score(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ fwktype.NodeInfo) (int64, *fwktype.Status) {
-	return 0, nil
+	return r.score, nil
 }
 
 func (r *testScoreRecorder) ScoreExtensions() fwktype.ScoreExtensions { return nil }
@@ -741,11 +742,11 @@ func Test_frameworkExtenderImpl_RunScorePlugins_ScoreResultRecorder(t *testing.T
 		wantCalls  int
 	}{
 		{
-			name:      "score success calls the recorder",
+			name:      "score success dispatches the weighted scores to every recorder",
 			wantCalls: 1,
 		},
 		{
-			name:       "score failure skips the recorder",
+			name:       "score failure skips every recorder",
 			scoreFails: true,
 			wantCalls:  0,
 		},
@@ -760,13 +761,18 @@ func Test_frameworkExtenderImpl_RunScorePlugins_ScoreResultRecorder(t *testing.T
 				WithKoordinatorSharedInformerFactory(koordSharedInformerFactory),
 			)
 			assert.NoError(t, err)
-			recorder := &testScoreRecorder{name: "TestRecorder"}
+			// Two recorders score 100 and 7 with weights 1 and 2, so both are notified with 100 and 14.
+			first := &testScoreRecorder{name: "Recorder-1", score: 100}
+			second := &testScoreRecorder{name: "Recorder-2", score: 7}
 			registeredPlugins := []schedulertesting.RegisterPluginFunc{
 				schedulertesting.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
 				schedulertesting.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
-				schedulertesting.RegisterScorePlugin(recorder.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
-					return recorder, nil
+				schedulertesting.RegisterScorePlugin(first.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+					return first, nil
 				}), 1),
+				schedulertesting.RegisterScorePlugin(second.name, PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+					return second, nil
+				}), 2),
 			}
 			if tt.scoreFails {
 				failPl := &failingScorePlugin{name: "FailingScore"}
@@ -792,9 +798,18 @@ func Test_frameworkExtenderImpl_RunScorePlugins_ScoreResultRecorder(t *testing.T
 			ni.SetNode(&corev1.Node{})
 			_, status := frameworkExtender.RunScorePlugins(context.TODO(), framework.NewCycleState(), &corev1.Pod{}, []fwktype.NodeInfo{ni})
 			assert.Equal(t, !tt.scoreFails, status.IsSuccess())
-			assert.Len(t, recorder.calls, tt.wantCalls)
+			assert.Len(t, first.calls, tt.wantCalls)
+			assert.Len(t, second.calls, tt.wantCalls)
 			if tt.wantCalls > 0 {
-				assert.Len(t, recorder.calls[0], 1)
+				wantScores := []fwktype.NodePluginScores{{
+					Scores: []fwktype.PluginScore{
+						{Name: first.name, Score: 100},
+						{Name: second.name, Score: 14},
+					},
+					TotalScore: 114,
+				}}
+				assert.Equal(t, wantScores, first.calls[0])
+				assert.Equal(t, wantScores, second.calls[0])
 			}
 		})
 	}
