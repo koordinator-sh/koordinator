@@ -47,6 +47,10 @@ if [[ -n "$KUBERNETES_VERSION" ]] && [[ "$(printf '%s\n%s\n' "1.34" "$KUBERNETES
   sed "s/feature-gates=/feature-gates=DisableDynamicResourceAllocationInformer=true,WatchListClient=false,/g" $(pwd)/config/manager/scheduler.yaml > /tmp/scheduler.yaml && mv /tmp/scheduler.yaml $(pwd)/config/manager/scheduler.yaml
 fi
 
-$(pwd)/hack/kustomize.sh "${KUSTOMIZE}" | sed -e 's/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/g' > /tmp/koordinator-kustomization.yaml
+# BECPUManager takes precedence over BECPUSuppress when both are enabled.
+$(pwd)/hack/kustomize.sh "${KUSTOMIZE}" | sed \
+  -e 's/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/g' \
+  -e 's/-feature-gates=AllAlpha=true,AllBeta=true$/&,BECPUSuppress=true,BECPUEvict=true,BECPUManager=false/' \
+  > /tmp/koordinator-kustomization.yaml
 
 kubectl apply -f /tmp/koordinator-kustomization.yaml
