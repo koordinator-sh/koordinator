@@ -17,6 +17,7 @@ limitations under the License.
 package deviceshare
 
 import (
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -502,4 +503,175 @@ func Test_nodeDeviceCache_OnPodUpdate_PositiveWhileAssumed_Suppressed(t *testing
 		"positive update while assumed must not re-add or mutate the ledger")
 	_, ok := assumedEntry(cache, pod.UID)
 	assert.True(t, ok, "positive update must leave the marker in place")
+}
+
+// rdmaVFAllocations builds an RDMA DeviceAllocations holding the given VF bus IDs per minor, in
+// the shape the allocator produces (the VFs travel in DeviceAllocation.Extension).
+func rdmaVFAllocations(vfsByMinor map[int32][]string) apiext.DeviceAllocations {
+	var list []*apiext.DeviceAllocation
+	for minor, busIDs := range vfsByMinor {
+		ext := &apiext.DeviceAllocationExtension{}
+		for _, busID := range busIDs {
+			ext.VirtualFunctions = append(ext.VirtualFunctions, apiext.VirtualFunction{BusID: busID})
+		}
+		list = append(list, &apiext.DeviceAllocation{
+			Minor:     minor,
+			Resources: corev1.ResourceList{apiext.ResourceRDMA: *resource.NewQuantity(int64(len(busIDs)), resource.DecimalSI)},
+			Extension: ext,
+		})
+	}
+	return apiext.DeviceAllocations{schedulingv1alpha1.RDMA: sortedByMinor(list)}
+}
+
+// allocatedVFs returns the RDMA VFs nd currently marks as allocated, per minor.
+func allocatedVFs(nd *nodeDevice) map[int][]string {
+	nd.lock.RLock()
+	defer nd.lock.RUnlock()
+	out := map[int][]string{}
+	if a := nd.vfAllocations[schedulingv1alpha1.RDMA]; a != nil {
+		for minor, vfs := range a.allocatedVFs {
+			out[minor] = vfs.List()
+		}
+	}
+	return out
+}
+
+func reserveAndAssume(t *testing.T, cache *nodeDeviceCache, node string, pod *corev1.Pod, alloc apiext.DeviceAllocations) {
+	reserveInto(cache, node, pod, alloc)
+	assert.NoError(t, cache.AssumePod(pod, node))
+}
+
+func Test_nodeDeviceCache_AssumePod_SnapshotKeepsVFs(t *testing.T) {
+	cache := newNodeDeviceCache(nil)
+	pod := assumeTestPod("1", "node-1")
+	reserveAndAssume(t, cache, "node-1", pod, rdmaVFAllocations(map[int32][]string{1: {"0000:c8:00.1"}}))
+
+	assumed, ok := assumedEntry(cache, pod.UID)
+	assert.True(t, ok)
+	assert.Equal(t, rdmaVFAllocations(map[int32][]string{1: {"0000:c8:00.1"}}), assumed.allocations)
+}
+
+// Every negative path that rolls an assumed pod back from its snapshot must return the pod's VFs,
+// so the next pod on the NIC can be allocated the released VF.
+func Test_nodeDeviceCache_ReleaseAssumed_ReleasesVFs(t *testing.T) {
+	const vf1, vf2 = "0000:c8:00.1", "0000:c8:00.2"
+	alloc := rdmaVFAllocations(map[int32][]string{1: {vf1}})
+	terminated := func(p *corev1.Pod) *corev1.Pod {
+		p = p.DeepCopy()
+		p.Status.Phase = corev1.PodSucceeded
+		return p
+	}
+	tests := []struct {
+		name    string
+		release func(cache *nodeDeviceCache, pod *corev1.Pod)
+	}{
+		{"delete before bind", func(c *nodeDeviceCache, p *corev1.Pod) { c.OnPodDelete(p) }},
+		{"delete after bind", func(c *nodeDeviceCache, p *corev1.Pod) { c.OnPodDelete(eventPodFrom(p, "node-1", alloc)) }},
+		{"terminated update", func(c *nodeDeviceCache, p *corev1.Pod) {
+			bound := eventPodFrom(p, "node-1", alloc)
+			c.OnPodUpdate(bound, terminated(bound))
+		}},
+		{"terminated add on relist", func(c *nodeDeviceCache, p *corev1.Pod) {
+			c.OnPodAdd(terminated(eventPodFrom(p, "node-1", alloc)))
+		}},
+		{"unassign update", func(c *nodeDeviceCache, p *corev1.Pod) {
+			c.OnPodUpdate(eventPodFrom(p, "node-1", alloc), unboundPod("1"))
+		}},
+		{"framework forget", func(c *nodeDeviceCache, p *corev1.Pod) { c.forgetPod(p) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := newNodeDeviceCache(nil)
+			pod := assumeTestPod("1", "node-1")
+			reserveAndAssume(t, cache, "node-1", pod, alloc)
+			nd := cache.getNodeDevice("node-1", false)
+			assert.Equal(t, map[int][]string{1: {vf1}}, allocatedVFs(nd))
+
+			tt.release(cache, pod)
+
+			_, ok := assumedEntry(cache, pod.UID)
+			assert.False(t, ok)
+			assert.Empty(t, rdmaMinors(nd, pod.Namespace, pod.Name))
+			assert.Empty(t, allocatedVFs(nd), "the pod's VF must be released")
+			deviceInfos := map[int]*schedulingv1alpha1.DeviceInfo{1: {
+				VFGroups: []schedulingv1alpha1.VirtualFunctionGroup{{VFs: []schedulingv1alpha1.VirtualFunction{{BusID: vf1}, {BusID: vf2}}}},
+			}}
+			nd.lock.RLock()
+			vf := allocateVF(nd.vfAllocations[schedulingv1alpha1.RDMA], deviceInfos, 1, nil, nil)
+			nd.lock.RUnlock()
+			if assert.NotNil(t, vf) {
+				assert.Equal(t, vf1, vf.BusID, "the released VF must be allocatable again")
+			}
+		})
+	}
+}
+
+// Releasing one assumed pod returns exactly its own VFs, including several VFs on one minor and
+// VFs on several minors, and leaves the VFs of another pod on the same NIC allocated.
+func Test_nodeDeviceCache_ReleaseAssumed_ReleasesOnlyOwnVFs(t *testing.T) {
+	cache := newNodeDeviceCache(nil)
+	podA := assumeTestPod("a", "node-1")
+	podB := assumeTestPod("b", "node-1")
+	reserveAndAssume(t, cache, "node-1", podA, rdmaVFAllocations(map[int32][]string{
+		1: {"0000:c8:00.1", "0000:c8:00.2"},
+		2: {"0000:c9:00.1"},
+	}))
+	reserveAndAssume(t, cache, "node-1", podB, rdmaVFAllocations(map[int32][]string{
+		1: {"0000:c8:00.3"},
+		2: {"0000:c9:00.2"},
+	}))
+	nd := cache.getNodeDevice("node-1", false)
+	assert.Equal(t, map[int][]string{
+		1: {"0000:c8:00.1", "0000:c8:00.2", "0000:c8:00.3"},
+		2: {"0000:c9:00.1", "0000:c9:00.2"},
+	}, allocatedVFs(nd))
+
+	cache.OnPodDelete(podA)
+	assert.Equal(t, map[int][]string{1: {"0000:c8:00.3"}, 2: {"0000:c9:00.2"}}, allocatedVFs(nd),
+		"only pod A's VFs may be released")
+	assert.ElementsMatch(t, []int{1, 2}, rdmaMinors(nd, podB.Namespace, podB.Name))
+	assumedB, ok := assumedEntry(cache, podB.UID)
+	assert.True(t, ok)
+	assert.Equal(t, rdmaVFAllocations(map[int32][]string{1: {"0000:c8:00.3"}, 2: {"0000:c9:00.2"}})[schedulingv1alpha1.RDMA],
+		sortedByMinor(assumedB.allocations[schedulingv1alpha1.RDMA]))
+
+	cache.OnPodDelete(podB)
+	assert.Empty(t, allocatedVFs(nd))
+}
+
+// Repeated and racing negative events for an already-released pod are no-ops: they must not
+// release a VF that has since been allocated to another pod, nor drive accounting negative.
+func Test_nodeDeviceCache_ReleaseAssumed_RepeatedReleaseKeepsOtherVFs(t *testing.T) {
+	const vf1, vf2 = "0000:c8:00.1", "0000:c8:00.2"
+	cache := newNodeDeviceCache(nil)
+	podA := assumeTestPod("a", "node-1")
+	podB := assumeTestPod("b", "node-1")
+	reserveAndAssume(t, cache, "node-1", podA, rdmaVFAllocations(map[int32][]string{1: {vf1}}))
+	reserveAndAssume(t, cache, "node-1", podB, rdmaVFAllocations(map[int32][]string{1: {vf2}}))
+	nd := cache.getNodeDevice("node-1", false)
+
+	cache.OnPodDelete(podA)
+	assert.Equal(t, map[int][]string{1: {vf2}}, allocatedVFs(nd))
+
+	// Pod C takes over the VF pod A released.
+	podC := assumeTestPod("c", "node-1")
+	reserveAndAssume(t, cache, "node-1", podC, rdmaVFAllocations(map[int32][]string{1: {vf1}}))
+
+	// Late duplicates for pod A from every negative path.
+	cache.OnPodDelete(podA)
+	cache.forgetPod(podA)
+	cache.OnPodUpdate(eventPodFrom(podA, "node-1", rdmaVFAllocations(map[int32][]string{1: {vf1}})), unboundPod("a"))
+	cache.OnPodDelete(eventPodFrom(podA, "node-1", rdmaVFAllocations(map[int32][]string{1: {vf1}})))
+
+	assert.Equal(t, map[int][]string{1: {vf1, vf2}}, allocatedVFs(nd), "pod B's and pod C's VFs must stay allocated")
+	nd.lock.RLock()
+	used := nd.deviceUsed[schedulingv1alpha1.RDMA][1][apiext.ResourceRDMA]
+	nd.lock.RUnlock()
+	assert.Equal(t, int64(2), used.Value(), "RDMA usage must still count pods B and C")
+}
+
+func sortedByMinor(list []*apiext.DeviceAllocation) []*apiext.DeviceAllocation {
+	out := append([]*apiext.DeviceAllocation(nil), list...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Minor < out[j].Minor })
+	return out
 }
