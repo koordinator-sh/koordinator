@@ -150,7 +150,9 @@ func (pl *ScaleDownBinPack) Balance(ctx context.Context, nodes []*corev1.Node) *
 		}
 
 		if len(eligible) == 0 {
-			// No evictable target pods on this node; skip it.
+			// The node is not a ranking candidate, but its skipped target pods
+			// still need the maximum deletion cost.
+			skippedTargetPods = append(skippedTargetPods, skipped...)
 			continue
 		}
 
@@ -160,7 +162,7 @@ func (pl *ScaleDownBinPack) Balance(ctx context.Context, nodes []*corev1.Node) *
 		candidateNodes = append(candidateNodes, node)
 	}
 
-	if len(eligibleTargetPods) == 0 {
+	if len(eligibleTargetPods) == 0 && len(skippedTargetPods) == 0 {
 		klog.V(4).InfoS("No eligible target pods found for ScaleDownBinPack")
 		return nil
 	}
