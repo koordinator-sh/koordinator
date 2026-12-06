@@ -50,7 +50,7 @@ fi
 # BECPUManager takes precedence over BECPUSuppress when both are enabled.
 $(pwd)/hack/kustomize.sh "${KUSTOMIZE}" | sed \
   -e 's/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/g' \
-  -e 's/-feature-gates=AllAlpha=true,AllBeta=true$/&,BECPUSuppress=true,BECPUEvict=true,BECPUManager=false/' \
+  -e 's/^\([[:space:]]*\)- -feature-gates=AllAlpha=true,AllBeta=true$/&,BECPUSuppress=true,BECPUEvict=true,BECPUManager=false\n\1- -only-evict-by-api=true/' \
   > /tmp/koordinator-kustomization.yaml
 
 kubectl apply -f /tmp/koordinator-kustomization.yaml

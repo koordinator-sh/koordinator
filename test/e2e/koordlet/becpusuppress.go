@@ -60,9 +60,17 @@ var _ = sigDescribe("BECPUSuppress", func() {
 
 	framework.KoordinatorDescribe("BECPUSuppress [koordlet]", func() {
 		framework.ConformanceIt("should throttle the BestEffort CPU quota when BECPUSuppress is enabled", func() {
-			patchSLOConfig(f.ClientSet, framework.TestContext.KoordinatorComponentNamespace, suppressConfig)
+			c := f.ClientSet
+			ns := framework.TestContext.KoordinatorComponentNamespace
+			patchSLOConfig(c, ns, disabledThresholdConfig)
 			pod := createBEPod(f, "be-pod-suppress", true)
 
+			gomega.Eventually(readBECPUQuota).WithArguments(f, pod.Name).
+				WithTimeout(90 * time.Second).WithPolling(5 * time.Second).
+				Should(gomega.Equal(int64(-1)))
+
+			enabled := suppressConfig
+			setResourceThresholdConfig(c, ns, &enabled)
 			gomega.Eventually(readBECPUQuota).WithArguments(f, pod.Name).
 				WithTimeout(90 * time.Second).WithPolling(5 * time.Second).
 				Should(gomega.BeNumerically(">", 0))
