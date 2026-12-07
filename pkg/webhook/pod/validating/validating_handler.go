@@ -33,11 +33,12 @@ import (
 )
 
 const (
-	ClusterReservation       = "ClusterReservation"
-	ClusterColocationProfile = "ClusterColocationProfile"
-	EvaluateQuota            = "EvaluateQuota"
-	DeviceResource           = "DeviceResource"
-	EnhancedValidation       = "EnhancedValidation"
+	ClusterReservation        = "ClusterReservation"
+	ClusterColocationProfile  = "ClusterColocationProfile"
+	EvaluateQuota             = "EvaluateQuota"
+	DeviceResource            = "DeviceResource"
+	EnhancedValidation        = "EnhancedValidation"
+	DeviceAllocatedAnnotation = "DeviceAllocatedAnnotation"
 )
 
 // PodValidatingHandler handles Pod
@@ -91,6 +92,14 @@ func (h *PodValidatingHandler) validatingPodFn(ctx context.Context, req admissio
 	_, reason, err = h.clusterReservationValidatingPod(ctx, req, newPod, oldPod)
 	metrics.RecordWebhookDurationMilliseconds(metrics.ValidatingWebhook,
 		metrics.Pod, string(req.Operation), err, ClusterReservation, time.Since(start).Seconds())
+	if err != nil {
+		return false, reason, err
+	}
+
+	start = time.Now()
+	_, reason, err = h.deviceAllocatedValidatingPod(ctx, req, newPod, oldPod)
+	metrics.RecordWebhookDurationMilliseconds(metrics.ValidatingWebhook,
+		metrics.Pod, string(req.Operation), err, DeviceAllocatedAnnotation, time.Since(start).Seconds())
 	if err != nil {
 		return false, reason, err
 	}

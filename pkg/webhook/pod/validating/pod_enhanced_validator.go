@@ -89,6 +89,13 @@ func InitFlags(fs *flag.FlagSet) {
 		PodEnhancedValidatorConfigName, "The name for the pod-enhanced-validator configuration.")
 	fs.DurationVar(&PodEnhancedValidatorReconcileInterval, "pod-enhanced-validator-reconcile-interval",
 		DefaultConfReconcileInterval, "The reconcile interval for the pod-enhanced-validator configuration.")
+	fs.StringVar(&DeviceAllocatedTrustedWriters, "device-allocated-admission-trusted-writers",
+		DeviceAllocatedTrustedWriters, "Comma-separated exact UserInfo.Username values allowed to set, change, or remove the "+
+			extension.AnnotationDeviceAllocated+" annotation. Must not be empty when the DeviceAllocatedAnnotationProtection "+
+			"feature gate is enabled. Defaults to the koord-scheduler service account in the install namespace. "+
+			"Pods in namespaces with a control-plane label are not checked.")
+	fs.BoolVar(&DeviceAllocatedAdmissionDryRun, "device-allocated-admission-dry-run", DeviceAllocatedAdmissionDryRun,
+		"If true, device-allocated admission allows all requests, but would-be denials are logged and recorded as metrics.")
 }
 
 // ValidationRule defines a single validation rule

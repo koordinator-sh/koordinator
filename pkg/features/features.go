@@ -118,6 +118,9 @@ const (
 	// BindingAdmissionWebhook enables validating webhook for Pod Binding requests
 	// to restrict which schedulers are allowed to bind pods.
 	BindingAdmissionWebhook featuregate.Feature = "BindingAdmissionWebhook"
+
+	// DeviceAllocatedAnnotationProtection enables trusted-writer checks on the device-allocated annotation.
+	DeviceAllocatedAnnotationProtection featuregate.Feature = "DeviceAllocatedAnnotationProtection"
 )
 
 var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
@@ -149,6 +152,7 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	DisableExtendedResourceSpec:             {Default: false, PreRelease: featuregate.Alpha},
 	DisableDeviceResourceSpec:               {Default: false, PreRelease: featuregate.Alpha},
 	BindingAdmissionWebhook:                 {Default: false, PreRelease: featuregate.Alpha},
+	DeviceAllocatedAnnotationProtection:     {Default: false, PreRelease: featuregate.Alpha},
 }
 
 const (

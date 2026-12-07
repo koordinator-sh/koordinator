@@ -18,13 +18,21 @@ package validating
 
 import (
 	"context"
+	"fmt"
+	"slices"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"github.com/koordinator-sh/koordinator/apis/extension"
+	"github.com/koordinator-sh/koordinator/pkg/features"
+	utilfeature "github.com/koordinator-sh/koordinator/pkg/util/feature"
 	"github.com/koordinator-sh/koordinator/pkg/util/reservation"
+	webhookmetrics "github.com/koordinator-sh/koordinator/pkg/webhook/metrics"
+	webhookutil "github.com/koordinator-sh/koordinator/pkg/webhook/util"
 )
 
 func (h *PodValidatingHandler) clusterReservationValidatingPod(ctx context.Context, req admission.Request, newPod, oldPod *corev1.Pod) (bool, string, error) {
@@ -62,4 +70,87 @@ func forbidSpecialAnnotations(pod *corev1.Pod) field.ErrorList {
 		}
 	}
 	return errorList
+}
+
+var (
+	// DeviceAllocatedTrustedWriters lists the exact usernames allowed to change the device-allocated annotation.
+	DeviceAllocatedTrustedWriters = defaultDeviceAllocatedTrustedWriter()
+
+	// DeviceAllocatedAdmissionDryRun allows all requests but logs and counts would-be denials.
+	DeviceAllocatedAdmissionDryRun = false
+
+	deviceAllocatedWriters []string
+)
+
+// defaultDeviceAllocatedTrustedWriter returns the koord-scheduler service account in the install namespace.
+func defaultDeviceAllocatedTrustedWriter() string {
+	return "system:serviceaccount:" + webhookutil.GetNamespace() + ":koord-scheduler"
+}
+
+// SetupDeviceAllocatedAdmission parses the trusted writers and must be called after flag parsing.
+// It fails if DeviceAllocatedAnnotationProtection is enabled with an empty allowlist.
+func SetupDeviceAllocatedAdmission() error {
+	deviceAllocatedWriters = parseList(DeviceAllocatedTrustedWriters)
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DeviceAllocatedAnnotationProtection) {
+		return nil
+	}
+	if len(deviceAllocatedWriters) == 0 {
+		return fmt.Errorf("--device-allocated-admission-trusted-writers must not be empty when %s is enabled",
+			features.DeviceAllocatedAnnotationProtection)
+	}
+	klog.Infof("device-allocated admission: trusted writers = %v", deviceAllocatedWriters)
+	if DeviceAllocatedAdmissionDryRun {
+		klog.Infof("device-allocated admission: DRY-RUN mode enabled")
+	}
+	return nil
+}
+
+// deviceAllocatedValidatingPod rejects changes to the device-allocated annotation by untrusted writers.
+func (h *PodValidatingHandler) deviceAllocatedValidatingPod(ctx context.Context, req admission.Request, newPod, oldPod *corev1.Pod) (bool, string, error) {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DeviceAllocatedAnnotationProtection) {
+		return true, "", nil
+	}
+	switch req.Operation {
+	case admissionv1.Create, admissionv1.Update:
+	default:
+		return true, "", nil
+	}
+	err := forbidUnauthorizedDeviceAllocatedMutation(req, newPod, oldPod).ToAggregate()
+	if err == nil {
+		return true, "", nil
+	}
+	if DeviceAllocatedAdmissionDryRun {
+		klog.V(3).Infof("device-allocated admission [DRY-RUN]: would deny pod %s/%s, username=%q",
+			req.Namespace, req.Name, req.UserInfo.Username)
+		webhookmetrics.RecordDeviceAllocatedAdmissionDecision(webhookmetrics.DecisionDryRun)
+		return true, "", nil
+	}
+	klog.V(3).Infof("device-allocated admission denied: pod %s/%s, username=%q",
+		req.Namespace, req.Name, req.UserInfo.Username)
+	webhookmetrics.RecordDeviceAllocatedAdmissionDecision(webhookmetrics.DecisionDenied)
+	return false, err.Error(), err
+}
+
+// forbidUnauthorizedDeviceAllocatedMutation returns an error if a user outside the allowlist adds,
+// changes, or removes the annotation. Matching is exact, so look-alike usernames are not trusted.
+func forbidUnauthorizedDeviceAllocatedMutation(req admission.Request, newPod, oldPod *corev1.Pod) field.ErrorList {
+	var oldValue, newValue string
+	var oldFound, newFound bool
+	if oldPod != nil {
+		oldValue, oldFound = oldPod.Annotations[extension.AnnotationDeviceAllocated]
+	}
+	if newPod != nil {
+		newValue, newFound = newPod.Annotations[extension.AnnotationDeviceAllocated]
+	}
+	if oldFound == newFound && oldValue == newValue {
+		return nil
+	}
+	// Fail closed: an empty allowlist trusts no one.
+	if slices.Contains(deviceAllocatedWriters, req.UserInfo.Username) {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(
+		field.NewPath("annotations", extension.AnnotationDeviceAllocated),
+		fmt.Sprintf("user %q is not a trusted writer", req.UserInfo.Username),
+	)}
 }
