@@ -624,6 +624,204 @@ func Test_frameworkExtenderImpl_RunFilterPluginsWithNominatedPods(t *testing.T) 
 	}
 }
 
+const addPodCounterStateKey = "test-add-pod-counter"
+
+type addPodCounterState struct {
+	count int
+}
+
+func (s *addPodCounterState) Clone() fwktype.StateData {
+	return &addPodCounterState{count: s.count}
+}
+
+type fakePreferNodesPlugin struct {
+	nodeNames []string
+}
+
+func (f *fakePreferNodesPlugin) Name() string { return "fakePreferNodesPlugin" }
+
+func (f *fakePreferNodesPlugin) PreferNodesPlugin() PreferNodesPlugin { return f }
+
+func (f *fakePreferNodesPlugin) PreferNodes(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ *fwktype.PreFilterResult) ([]string, *fwktype.Status) {
+	return f.nodeNames, nil
+}
+
+func (f *fakePreferNodesPlugin) PreFilter(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ []fwktype.NodeInfo) (*fwktype.PreFilterResult, *fwktype.Status) {
+	return nil, nil
+}
+
+func (f *fakePreferNodesPlugin) PreFilterExtensions() fwktype.PreFilterExtensions { return nil }
+
+// nominatedReservePodTransformer mirrors reservation.BeforeFilter: snapshot the nodeInfo, add each
+// nominated reserve pod, and replay the addition through RunPreFilterExtensionAddPod.
+type nominatedReservePodTransformer struct {
+	handle          fwktype.Handle
+	nominated       map[string][]*corev1.Pod
+	filterFailNodes sets.Set[string]
+	filterPodNames  map[string][]string
+}
+
+func (t *nominatedReservePodTransformer) Name() string { return "nominatedReservePodTransformer" }
+
+func (t *nominatedReservePodTransformer) BeforeFilter(ctx context.Context, cycleState fwktype.CycleState, pod *corev1.Pod, nodeInfo fwktype.NodeInfo) (*corev1.Pod, fwktype.NodeInfo, bool, *fwktype.Status) {
+	reservePods := t.nominated[nodeInfo.Node().Name]
+	if len(reservePods) == 0 {
+		return pod, nodeInfo, false, nil
+	}
+	nodeInfoOut := nodeInfo.Snapshot()
+	for _, reservePod := range reservePods {
+		pInfo, _ := framework.NewPodInfo(reservePod)
+		nodeInfoOut.AddPodInfo(pInfo)
+		status := t.handle.RunPreFilterExtensionAddPod(ctx, cycleState, pod, pInfo, nodeInfoOut)
+		if !status.IsSuccess() {
+			return pod, nodeInfo, false, status
+		}
+	}
+	return pod, nodeInfoOut, true, nil
+}
+
+func (t *nominatedReservePodTransformer) Filter(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, nodeInfo fwktype.NodeInfo) *fwktype.Status {
+	var podNames []string
+	for _, pi := range nodeInfo.GetPods() {
+		podNames = append(podNames, pi.GetPod().Name)
+	}
+	t.filterPodNames[nodeInfo.Node().Name] = podNames
+	if t.filterFailNodes.Has(nodeInfo.Node().Name) {
+		return fwktype.NewStatus(fwktype.Unschedulable, "node rejected by nominatedReservePodTransformer")
+	}
+	return nil
+}
+
+// addPodCountingPlugin is the observation point: only AddPod bumps the counter.
+type addPodCountingPlugin struct {
+	observedCounts []int
+}
+
+func (p *addPodCountingPlugin) Name() string { return "addPodCountingPlugin" }
+
+func (p *addPodCountingPlugin) PreFilter(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ []fwktype.NodeInfo) (*fwktype.PreFilterResult, *fwktype.Status) {
+	return nil, nil
+}
+
+func (p *addPodCountingPlugin) PreFilterExtensions() fwktype.PreFilterExtensions { return p }
+
+func (p *addPodCountingPlugin) AddPod(_ context.Context, cycleState fwktype.CycleState, _ *corev1.Pod, _ fwktype.PodInfo, _ fwktype.NodeInfo) *fwktype.Status {
+	stateData, err := cycleState.Read(addPodCounterStateKey)
+	if err != nil {
+		return fwktype.AsStatus(err)
+	}
+	counter := stateData.(*addPodCounterState)
+	counter.count++
+	p.observedCounts = append(p.observedCounts, counter.count)
+	return nil
+}
+
+func (p *addPodCountingPlugin) RemovePod(_ context.Context, _ fwktype.CycleState, _ *corev1.Pod, _ fwktype.PodInfo, _ fwktype.NodeInfo) *fwktype.Status {
+	return nil
+}
+
+// Test_frameworkExtenderImpl_RunPreferNodesPlugin_NominatedReservation verifies hint validation
+// counts a nominated reserve pod once per candidate and never mutates the caller's cycle state.
+func Test_frameworkExtenderImpl_RunPreferNodesPlugin_NominatedReservation(t *testing.T) {
+	tests := []struct {
+		name             string
+		preferredNodes   []string
+		filterFailNodes  []string
+		wantNodeName     string
+		wantAddPodCounts []int
+	}{
+		{
+			name:             "nominated reservation counted once per preferred node",
+			preferredNodes:   []string{"node-a", "node-b"},
+			filterFailNodes:  []string{"node-a"},
+			wantNodeName:     "node-b",
+			wantAddPodCounts: []int{1, 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reservePods := map[string]*corev1.Pod{}
+			nominated := map[string][]*corev1.Pod{}
+			for _, nodeName := range tt.preferredNodes {
+				reservePod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "reserve-pod-" + nodeName}}
+				reservePods[nodeName] = reservePod
+				nominated[nodeName] = []*corev1.Pod{reservePod}
+			}
+
+			preferPlugin := &fakePreferNodesPlugin{nodeNames: tt.preferredNodes}
+			countingPlugin := &addPodCountingPlugin{}
+			filterTransformer := &nominatedReservePodTransformer{
+				nominated:       nominated,
+				filterFailNodes: sets.New[string](tt.filterFailNodes...),
+				filterPodNames:  map[string][]string{},
+			}
+
+			koordClientSet := koordfake.NewSimpleClientset()
+			koordSharedInformerFactory := koordinatorinformers.NewSharedInformerFactory(koordClientSet, 0)
+			extenderFactory, err := NewFrameworkExtenderFactory(
+				WithKoordinatorClientSet(koordClientSet),
+				WithKoordinatorSharedInformerFactory(koordSharedInformerFactory),
+			)
+			assert.NoError(t, err)
+			registeredPlugins := []schedulertesting.RegisterPluginFunc{
+				schedulertesting.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				schedulertesting.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				schedulertesting.RegisterPreFilterPlugin("fakePreferNodesPlugin", PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+					return preferPlugin, nil
+				})),
+				schedulertesting.RegisterPreFilterPlugin("addPodCountingPlugin", PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, _ fwktype.Handle) (fwktype.Plugin, error) {
+					return countingPlugin, nil
+				})),
+				schedulertesting.RegisterFilterPlugin("nominatedReservePodTransformer", PluginFactoryProxy(extenderFactory, func(_ context.Context, _ runtime.Object, handle fwktype.Handle) (fwktype.Plugin, error) {
+					filterTransformer.handle = handle
+					return filterTransformer, nil
+				})),
+			}
+			nodeInfos := make([]fwktype.NodeInfo, 0, len(tt.preferredNodes))
+			for _, nodeName := range tt.preferredNodes {
+				nodeInfo := framework.NewNodeInfo()
+				nodeInfo.SetNode(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}})
+				nodeInfos = append(nodeInfos, nodeInfo)
+			}
+			fakeClient := kubefake.NewSimpleClientset()
+			sharedInformerFactory := informers.NewSharedInformerFactory(fakeClient, 0)
+			fh, err := schedulertesting.NewFramework(
+				context.TODO(),
+				registeredPlugins,
+				"koord-scheduler",
+				frameworkruntime.WithSnapshotSharedLister(fakeNodeInfoLister{nodeInfoLister: nodeInfoLister(nodeInfos)}),
+				frameworkruntime.WithClientSet(fakeClient),
+				frameworkruntime.WithInformerFactory(sharedInformerFactory),
+				frameworkruntime.WithPodNominator(NewFakePodNominator()),
+			)
+			assert.NoError(t, err)
+			extender := extenderFactory.NewFrameworkExtender(fh)
+			extender.SetConfiguredPlugins(fh.ListPlugins())
+			impl := extender.(*frameworkExtenderImpl)
+
+			state := framework.NewCycleState()
+			state.Write(addPodCounterStateKey, &addPodCounterState{})
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}}
+			nodeName, status := impl.RunPreferNodesPlugin(context.TODO(), state, pod, nil)
+			assert.True(t, status.IsSuccess(), "expected success, got: %v", status)
+			assert.Equal(t, tt.wantNodeName, nodeName)
+
+			// each candidate pass adds its reserve pod exactly once; a shared cycle state would give [1, 2]
+			assert.Equal(t, tt.wantAddPodCounts, countingPlugin.observedCounts)
+
+			// the nodeInfo handed to Filter must actually carry the reserve pod
+			for _, candidate := range tt.preferredNodes {
+				assert.Equal(t, []string{reservePods[candidate].Name}, filterTransformer.filterPodNames[candidate],
+					"Filter must see the nominated reserve pod on %s", candidate)
+			}
+
+			stateData, err := state.Read(addPodCounterStateKey)
+			assert.NoError(t, err)
+			assert.Equal(t, 0, stateData.(*addPodCounterState).count, "hint validation must not accumulate into the caller's cycle state")
+		})
+	}
+}
+
 func Test_frameworkExtenderImpl_RunScorePlugins(t *testing.T) {
 	tests := []struct {
 		name       string

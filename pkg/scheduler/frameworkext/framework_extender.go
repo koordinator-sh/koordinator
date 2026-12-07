@@ -524,7 +524,7 @@ func (ext *frameworkExtenderImpl) RunPreferNodesPlugin(ctx context.Context, cycl
 				klog.ErrorS(err, "Failed to get preferred nodeInfo, aborted", "pod", klog.KObj(pod), "plugin", pl.Name(), "node", nodeName)
 				continue
 			}
-			status = ext.RunFilterPluginsWithNominatedPods(ctx, cycleState, pod, nodeInfo)
+			status = ext.RunFilterPluginsWithNominatedPods(ctx, cycleState.Clone(), pod, nodeInfo)
 			if status.IsSuccess() { // pick first suitable node
 				return nodeName, nil
 			} else {
