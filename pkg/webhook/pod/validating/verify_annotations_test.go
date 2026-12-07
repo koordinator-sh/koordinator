@@ -18,8 +18,12 @@ package validating
 
 import (
 	"context"
+	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,6 +40,7 @@ import (
 	"github.com/koordinator-sh/koordinator/pkg/util"
 	utilfeature "github.com/koordinator-sh/koordinator/pkg/util/feature"
 	"github.com/koordinator-sh/koordinator/pkg/util/reservation"
+	webhookmetrics "github.com/koordinator-sh/koordinator/pkg/webhook/metrics"
 )
 
 func init() {
@@ -169,8 +174,7 @@ func TestForbidUnauthorizedDeviceAllocatedMutation(t *testing.T) {
 			wantForbidden:  true,
 		},
 		{
-			// The scheduler PreBind patch adds the annotation; it must pass so that a
-			// failurePolicy=Fail webhook does not block normal device scheduling.
+			// The scheduler's PreBind patch; rejecting it would leave device pods Pending.
 			name:           "update adding the annotation by the scheduler is allowed",
 			trustedWriters: schedulerUser,
 			username:       schedulerUser,
@@ -178,11 +182,17 @@ func TestForbidUnauthorizedDeviceAllocatedMutation(t *testing.T) {
 			newPod:         podWithAnnotation(ptr(allocation)),
 		},
 		{
-			// A look-alike service account in another namespace shares the name but
-			// not the full username; an exact match must reject it.
 			name:           "update adding the annotation by a look-alike in another namespace is rejected",
 			trustedWriters: schedulerUser,
 			username:       "system:serviceaccount:other:koord-scheduler",
+			oldPod:         podWithAnnotation(nil),
+			newPod:         podWithAnnotation(ptr(allocation)),
+			wantForbidden:  true,
+		},
+		{
+			name:           "update adding the annotation by a user whose name only contains a trusted writer is rejected",
+			trustedWriters: schedulerUser,
+			username:       schedulerUser + "-copy",
 			oldPod:         podWithAnnotation(nil),
 			newPod:         podWithAnnotation(ptr(allocation)),
 			wantForbidden:  true,
@@ -211,19 +221,35 @@ func TestForbidUnauthorizedDeviceAllocatedMutation(t *testing.T) {
 			newPod:         podWithAnnotation(nil),
 		},
 		{
-			name:           "empty allowlist disables the check",
+			name:           "empty allowlist rejects even the scheduler",
 			trustedWriters: "",
+			username:       schedulerUser,
+			oldPod:         podWithAnnotation(nil),
+			newPod:         podWithAnnotation(ptr(allocation)),
+			wantForbidden:  true,
+		},
+		{
+			name:           "multi-writer allowlist with whitespace allows a listed writer",
+			trustedWriters: " system:serviceaccount:kube-system:other-scheduler , " + schedulerUser + " ",
+			username:       schedulerUser,
+			oldPod:         podWithAnnotation(nil),
+			newPod:         podWithAnnotation(ptr(allocation)),
+		},
+		{
+			name:           "multi-writer allowlist with whitespace rejects an unlisted user",
+			trustedWriters: " system:serviceaccount:kube-system:other-scheduler , " + schedulerUser + " ",
 			username:       ordinaryUser,
 			oldPod:         podWithAnnotation(nil),
 			newPod:         podWithAnnotation(ptr(allocation)),
+			wantForbidden:  true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			old := DeviceAllocatedTrustedWriters
-			DeviceAllocatedTrustedWriters = tt.trustedWriters
-			defer func() { DeviceAllocatedTrustedWriters = old }()
+			old := deviceAllocatedWriters
+			deviceAllocatedWriters = parseList(tt.trustedWriters)
+			defer func() { deviceAllocatedWriters = old }()
 
 			req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
 				UserInfo: authenticationv1.UserInfo{Username: tt.username},
@@ -236,6 +262,9 @@ func TestForbidUnauthorizedDeviceAllocatedMutation(t *testing.T) {
 				}
 				if errs[0].Type != field.ErrorTypeForbidden {
 					t.Errorf("expected a Forbidden error, got type %q", errs[0].Type)
+				}
+				if !strings.Contains(errs[0].Detail, strconv.Quote(tt.username)) {
+					t.Errorf("expected the error to name user %q, got %q", tt.username, errs[0].Detail)
 				}
 				return
 			}
@@ -252,25 +281,144 @@ func TestDeviceAllocatedValidatingPod(t *testing.T) {
 		newPod.Annotations = map[string]string{extension.AnnotationDeviceAllocated: `{"gpu":[{"minor":0}]}`}
 		return newPod, &corev1.Pod{}
 	}
-	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
-		Operation: admissionv1.Update,
-		UserInfo:  authenticationv1.UserInfo{Username: "system:serviceaccount:default:alice"},
-	}}
+	const user = "system:serviceaccount:default:alice"
+	request := func(op admissionv1.Operation) admission.Request {
+		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: op,
+			UserInfo:  authenticationv1.UserInfo{Username: user},
+		}}
+	}
+	oldWriters, oldDryRun := deviceAllocatedWriters, DeviceAllocatedAdmissionDryRun
+	deviceAllocatedWriters = []string{"system:serviceaccount:koordinator-system:koord-scheduler"}
+	defer func() { deviceAllocatedWriters, DeviceAllocatedAdmissionDryRun = oldWriters, oldDryRun }()
 	h := &PodValidatingHandler{}
 
 	t.Run("feature gate disabled allows the mutation", func(t *testing.T) {
 		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, false)()
 		newPod, oldPod := annotated()
-		if allowed, _, err := h.deviceAllocatedValidatingPod(context.TODO(), req, newPod, oldPod); !allowed || err != nil {
+		if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod); !allowed || err != nil {
 			t.Fatalf("gate off: want allowed, got allowed=%v err=%v", allowed, err)
 		}
 	})
 
-	t.Run("feature gate enabled rejects an untrusted mutation", func(t *testing.T) {
+	t.Run("feature gate enabled rejects an untrusted mutation and names the user", func(t *testing.T) {
 		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
+		counter := webhookmetrics.DeviceAllocatedAdmissionDecisions.WithLabelValues(webhookmetrics.DecisionDenied)
+		before := testutil.ToFloat64(counter)
 		newPod, oldPod := annotated()
-		if allowed, _, err := h.deviceAllocatedValidatingPod(context.TODO(), req, newPod, oldPod); allowed || err == nil {
+		allowed, reason, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod)
+		if allowed || err == nil {
 			t.Fatalf("gate on: want rejected, got allowed=%v err=%v", allowed, err)
 		}
+		if !strings.Contains(reason, strconv.Quote(user)) {
+			t.Errorf("expected the reason to name user %q, got %q", user, reason)
+		}
+		if got := testutil.ToFloat64(counter) - before; got != 1 {
+			t.Errorf("gate on: want 1 counted denial, got %v", got)
+		}
 	})
+
+	for _, op := range []admissionv1.Operation{admissionv1.Delete, admissionv1.Connect} {
+		t.Run(string(op)+" is not checked", func(t *testing.T) {
+			defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
+			newPod, oldPod := annotated()
+			if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(op), newPod, oldPod); !allowed || err != nil {
+				t.Fatalf("%s: want allowed, got allowed=%v err=%v", op, allowed, err)
+			}
+		})
+	}
+
+	t.Run("dry-run allows an untrusted mutation and counts it", func(t *testing.T) {
+		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
+		DeviceAllocatedAdmissionDryRun = true
+		defer func() { DeviceAllocatedAdmissionDryRun = false }()
+		counter := webhookmetrics.DeviceAllocatedAdmissionDecisions.WithLabelValues(webhookmetrics.DecisionDryRun)
+		before := testutil.ToFloat64(counter)
+		newPod, oldPod := annotated()
+		if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod); !allowed || err != nil {
+			t.Fatalf("dry-run: want allowed, got allowed=%v err=%v", allowed, err)
+		}
+		if got := testutil.ToFloat64(counter) - before; got != 1 {
+			t.Errorf("dry-run: want 1 counted would-be denial, got %v", got)
+		}
+	})
+}
+
+func TestSetupDeviceAllocatedAdmission(t *testing.T) {
+	tests := []struct {
+		name        string
+		gate        bool
+		writers     string
+		wantErr     bool
+		wantWriters []string
+	}{
+		{name: "gate on with the default writer", gate: true, writers: defaultDeviceAllocatedTrustedWriter(),
+			wantWriters: []string{defaultDeviceAllocatedTrustedWriter()}},
+		{name: "gate on with whitespace around writers", gate: true, writers: " a , b ", wantWriters: []string{"a", "b"}},
+		{name: "gate on with an empty allowlist fails", gate: true, writers: "", wantErr: true},
+		{name: "gate on with only separators fails", gate: true, writers: " , ", wantErr: true},
+		{name: "gate off with an empty allowlist is not an error", gate: false, writers: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, tt.gate)()
+			oldFlag, oldWriters := DeviceAllocatedTrustedWriters, deviceAllocatedWriters
+			defer func() { DeviceAllocatedTrustedWriters, deviceAllocatedWriters = oldFlag, oldWriters }()
+
+			DeviceAllocatedTrustedWriters = tt.writers
+			err := SetupDeviceAllocatedAdmission()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("want error %v, got %v", tt.wantErr, err)
+			}
+			if !tt.wantErr && !reflect.DeepEqual(deviceAllocatedWriters, tt.wantWriters) {
+				t.Errorf("want writers %v, got %v", tt.wantWriters, deviceAllocatedWriters)
+			}
+		})
+	}
+}
+
+func TestDefaultDeviceAllocatedTrustedWriter(t *testing.T) {
+	t.Run("uses the install namespace", func(t *testing.T) {
+		t.Setenv("POD_NAMESPACE", "koord-ns")
+		if got, want := defaultDeviceAllocatedTrustedWriter(), "system:serviceaccount:koord-ns:koord-scheduler"; got != want {
+			t.Errorf("want %q, got %q", want, got)
+		}
+	})
+	t.Run("falls back to koordinator-system", func(t *testing.T) {
+		t.Setenv("POD_NAMESPACE", "")
+		if got, want := defaultDeviceAllocatedTrustedWriter(), "system:serviceaccount:koordinator-system:koord-scheduler"; got != want {
+			t.Errorf("want %q, got %q", want, got)
+		}
+	})
+}
+
+func TestDeviceAllocatedAnnotationThroughHandle(t *testing.T) {
+	const schedulerUser = "system:serviceaccount:koordinator-system:koord-scheduler"
+	defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
+	oldWriters := deviceAllocatedWriters
+	deviceAllocatedWriters = []string{schedulerUser}
+	defer func() { deviceAllocatedWriters = oldWriters }()
+
+	handler := makeTestHandler()
+	podJSON := []byte(`{"metadata":{"name":"pod1","namespace":"default","annotations":{"` +
+		extension.AnnotationDeviceAllocated + `":"{\"gpu\":[{\"minor\":0}]}"}}}`)
+	for _, tt := range []struct {
+		username    string
+		wantAllowed bool
+	}{
+		{username: "system:serviceaccount:default:alice", wantAllowed: false},
+		{username: schedulerUser, wantAllowed: true},
+	} {
+		t.Run(tt.username, func(t *testing.T) {
+			resp := handler.Handle(t.Context(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Resource:  gvr("pods"),
+				Operation: admissionv1.Create,
+				Object:    runtime.RawExtension{Raw: podJSON},
+				UserInfo:  authenticationv1.UserInfo{Username: tt.username},
+			}})
+			if resp.Allowed != tt.wantAllowed {
+				t.Errorf("want allowed=%v, got %v: %v", tt.wantAllowed, resp.Allowed, resp.Result)
+			}
+		})
+	}
 }

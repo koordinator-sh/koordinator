@@ -119,8 +119,7 @@ const (
 	// to restrict which schedulers are allowed to bind pods.
 	BindingAdmissionWebhook featuregate.Feature = "BindingAdmissionWebhook"
 
-	// DeviceAllocatedAnnotationProtection enables the admission check that
-	// restricts the device-allocated annotation to trusted writers.
+	// DeviceAllocatedAnnotationProtection enables trusted-writer checks on the device-allocated annotation.
 	DeviceAllocatedAnnotationProtection featuregate.Feature = "DeviceAllocatedAnnotationProtection"
 )
 
