@@ -18,6 +18,7 @@ package validating
 
 import (
 	"context"
+	"flag"
 	"reflect"
 	"strconv"
 	"strings"
@@ -349,9 +350,11 @@ func TestSetupDeviceAllocatedAdmission(t *testing.T) {
 		name        string
 		gate        bool
 		writers     string
+		dryRun      bool
 		wantErr     bool
 		wantWriters []string
 	}{
+		{name: "gate on with dry-run", gate: true, writers: "a", dryRun: true, wantWriters: []string{"a"}},
 		{name: "gate on with the default writer", gate: true, writers: defaultDeviceAllocatedTrustedWriter(),
 			wantWriters: []string{defaultDeviceAllocatedTrustedWriter()}},
 		{name: "gate on with whitespace around writers", gate: true, writers: " a , b ", wantWriters: []string{"a", "b"}},
@@ -362,10 +365,12 @@ func TestSetupDeviceAllocatedAdmission(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, tt.gate)()
-			oldFlag, oldWriters := DeviceAllocatedTrustedWriters, deviceAllocatedWriters
-			defer func() { DeviceAllocatedTrustedWriters, deviceAllocatedWriters = oldFlag, oldWriters }()
+			oldFlag, oldWriters, oldDryRun := DeviceAllocatedTrustedWriters, deviceAllocatedWriters, DeviceAllocatedAdmissionDryRun
+			defer func() {
+				DeviceAllocatedTrustedWriters, deviceAllocatedWriters, DeviceAllocatedAdmissionDryRun = oldFlag, oldWriters, oldDryRun
+			}()
 
-			DeviceAllocatedTrustedWriters = tt.writers
+			DeviceAllocatedTrustedWriters, DeviceAllocatedAdmissionDryRun = tt.writers, tt.dryRun
 			err := SetupDeviceAllocatedAdmission()
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("want error %v, got %v", tt.wantErr, err)
@@ -374,6 +379,39 @@ func TestSetupDeviceAllocatedAdmission(t *testing.T) {
 				t.Errorf("want writers %v, got %v", tt.wantWriters, deviceAllocatedWriters)
 			}
 		})
+	}
+}
+
+func TestInitFlagsDeviceAllocatedAdmission(t *testing.T) {
+	oldWriters, oldDryRun, oldInterval := DeviceAllocatedTrustedWriters, DeviceAllocatedAdmissionDryRun, PodEnhancedValidatorReconcileInterval
+	defer func() {
+		DeviceAllocatedTrustedWriters, DeviceAllocatedAdmissionDryRun, PodEnhancedValidatorReconcileInterval = oldWriters, oldDryRun, oldInterval
+	}()
+
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	InitFlags(fs)
+	for name, want := range map[string]string{
+		"device-allocated-admission-trusted-writers": defaultDeviceAllocatedTrustedWriter(),
+		"device-allocated-admission-dry-run":         "false",
+	} {
+		f := fs.Lookup(name)
+		if f == nil {
+			t.Errorf("flag %q not registered", name)
+			continue
+		}
+		if f.DefValue != want {
+			t.Errorf("flag %q default = %q, want %q", name, f.DefValue, want)
+		}
+	}
+
+	if err := fs.Parse([]string{
+		"--device-allocated-admission-trusted-writers=a,b",
+		"--device-allocated-admission-dry-run",
+	}); err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if DeviceAllocatedTrustedWriters != "a,b" || !DeviceAllocatedAdmissionDryRun {
+		t.Errorf("got writers %q, dry-run %v", DeviceAllocatedTrustedWriters, DeviceAllocatedAdmissionDryRun)
 	}
 }
 
