@@ -437,21 +437,46 @@ func TestDeviceAllocatedAnnotationThroughHandle(t *testing.T) {
 	deviceAllocatedWriters = []string{schedulerUser}
 	defer func() { deviceAllocatedWriters = oldWriters }()
 
+	const user = "system:serviceaccount:default:alice"
+	podJSON := func(labels, allocated string) []byte {
+		annotations := ""
+		if allocated != "" {
+			annotations = `,"annotations":{"` + extension.AnnotationDeviceAllocated + `":` + strconv.Quote(allocated) + `}`
+		}
+		return []byte(`{"metadata":{"name":"pod1","namespace":"default","labels":{` + labels + `}` + annotations + `}}`)
+	}
+	gpu0, gpu1 := `{"gpu":[{"minor":0}]}`, `{"gpu":[{"minor":1}]}`
+
 	handler := makeTestHandler()
-	podJSON := []byte(`{"metadata":{"name":"pod1","namespace":"default","annotations":{"` +
-		extension.AnnotationDeviceAllocated + `":"{\"gpu\":[{\"minor\":0}]}"}}}`)
 	for _, tt := range []struct {
+		name        string
+		operation   admissionv1.Operation
 		username    string
+		oldPod      []byte
+		newPod      []byte
 		wantAllowed bool
 	}{
-		{username: "system:serviceaccount:default:alice", wantAllowed: false},
-		{username: schedulerUser, wantAllowed: true},
+		{name: "create by untrusted user", operation: admissionv1.Create, username: user,
+			newPod: podJSON("", gpu0), wantAllowed: false},
+		{name: "create by scheduler", operation: admissionv1.Create, username: schedulerUser,
+			newPod: podJSON("", gpu0), wantAllowed: true},
+		{name: "update adds by scheduler", operation: admissionv1.Update, username: schedulerUser,
+			oldPod: podJSON("", ""), newPod: podJSON("", gpu0), wantAllowed: true},
+		{name: "update adds by untrusted user", operation: admissionv1.Update, username: user,
+			oldPod: podJSON("", ""), newPod: podJSON("", gpu0), wantAllowed: false},
+		{name: "update changes by untrusted user", operation: admissionv1.Update, username: user,
+			oldPod: podJSON("", gpu0), newPod: podJSON("", gpu1), wantAllowed: false},
+		{name: "update removes by untrusted user", operation: admissionv1.Update, username: user,
+			oldPod: podJSON("", gpu0), newPod: podJSON("", ""), wantAllowed: false},
+		{name: "update keeps the value by untrusted user", operation: admissionv1.Update, username: user,
+			oldPod: podJSON("", gpu0), newPod: podJSON(`"app":"web"`, gpu0), wantAllowed: true},
 	} {
-		t.Run(tt.username, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			resp := handler.Handle(t.Context(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
 				Resource:  gvr("pods"),
-				Operation: admissionv1.Create,
-				Object:    runtime.RawExtension{Raw: podJSON},
+				Operation: tt.operation,
+				Object:    runtime.RawExtension{Raw: tt.newPod},
+				OldObject: runtime.RawExtension{Raw: tt.oldPod},
 				UserInfo:  authenticationv1.UserInfo{Username: tt.username},
 			}})
 			if resp.Allowed != tt.wantAllowed {
