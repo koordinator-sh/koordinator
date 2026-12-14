@@ -20,7 +20,10 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
+	"time"
 
+	"golang.org/x/time/rate"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -80,15 +83,18 @@ var (
 	DeviceAllocatedAdmissionDryRun = false
 
 	deviceAllocatedWriters []string
+
+	emptyDeviceAllocatedWritersWarning = &rate.Sometimes{Interval: time.Minute}
+
+	// wellKnownGroups are group names that never match a UserInfo.Username.
+	wellKnownGroups = []string{"system:authenticated", "system:unauthenticated", "system:masters", "system:nodes", "system:bootstrappers"}
 )
 
-// defaultDeviceAllocatedTrustedWriter returns the koord-scheduler service account in the install namespace.
 func defaultDeviceAllocatedTrustedWriter() string {
 	return "system:serviceaccount:" + webhookutil.GetNamespace() + ":koord-scheduler"
 }
 
-// SetupDeviceAllocatedAdmission parses the trusted writers and must be called after flag parsing.
-// It fails if DeviceAllocatedAnnotationProtection is enabled with an empty allowlist.
+// SetupDeviceAllocatedAdmission parses and validates the trusted writers; call it after flag parsing.
 func SetupDeviceAllocatedAdmission() error {
 	deviceAllocatedWriters = parseList(DeviceAllocatedTrustedWriters)
 	if !utilfeature.DefaultFeatureGate.Enabled(features.DeviceAllocatedAnnotationProtection) {
@@ -99,10 +105,39 @@ func SetupDeviceAllocatedAdmission() error {
 			features.DeviceAllocatedAnnotationProtection)
 	}
 	klog.Infof("device-allocated admission: trusted writers = %v", deviceAllocatedWriters)
+	for _, writer := range deviceAllocatedWriters {
+		if msg := deviceAllocatedWriterWarning(writer); msg != "" {
+			klog.Warningf("device-allocated admission: trusted writer %q %s", writer, msg)
+		}
+	}
 	if DeviceAllocatedAdmissionDryRun {
 		klog.Infof("device-allocated admission: DRY-RUN mode enabled")
 	}
 	return nil
+}
+
+// deviceAllocatedWriterWarning returns why writer may never match a UserInfo.Username, or "".
+func deviceAllocatedWriterWarning(writer string) string {
+	const sa = "system:serviceaccount:"
+	if strings.HasPrefix(writer, "system:serviceaccounts") || slices.Contains(wellKnownGroups, writer) {
+		return "is a group, but only usernames are matched"
+	}
+	if writer == "system:anonymous" {
+		return "is the anonymous user"
+	}
+	if rest, ok := strings.CutPrefix(writer, sa); ok {
+		if ns, name, ok := strings.Cut(rest, ":"); !ok || ns == "" || name == "" || strings.Contains(name, ":") {
+			return "is not a valid service account username, want " + sa + "<namespace>:<name>"
+		}
+		return ""
+	}
+	if strings.HasPrefix(writer, "system:serviceaccount") {
+		return "is not a valid service account username, want " + sa + "<namespace>:<name>"
+	}
+	if !strings.HasPrefix(writer, "system:") {
+		return "does not look like a service account username (" + sa + "<namespace>:<name>)"
+	}
+	return ""
 }
 
 // deviceAllocatedValidatingPod rejects changes to the device-allocated annotation by untrusted writers.
@@ -113,10 +148,16 @@ func (h *PodValidatingHandler) deviceAllocatedValidatingPod(ctx context.Context,
 	switch req.Operation {
 	case admissionv1.Create, admissionv1.Update:
 	default:
+		webhookmetrics.RecordDeviceAllocatedAdmissionDecision(webhookmetrics.DecisionOutOfScope)
+		return true, "", nil
+	}
+	if !deviceAllocatedAnnotationChanged(newPod, oldPod) {
+		webhookmetrics.RecordDeviceAllocatedAdmissionDecision(webhookmetrics.DecisionUnchanged)
 		return true, "", nil
 	}
 	err := forbidUnauthorizedDeviceAllocatedMutation(req, newPod, oldPod).ToAggregate()
 	if err == nil {
+		webhookmetrics.RecordDeviceAllocatedAdmissionDecision(webhookmetrics.DecisionAllowedByUserName)
 		return true, "", nil
 	}
 	if DeviceAllocatedAdmissionDryRun {
@@ -131,9 +172,29 @@ func (h *PodValidatingHandler) deviceAllocatedValidatingPod(ctx context.Context,
 	return false, err.Error(), err
 }
 
-// forbidUnauthorizedDeviceAllocatedMutation returns an error if a user outside the allowlist adds,
-// changes, or removes the annotation. Matching is exact, so look-alike usernames are not trusted.
+// forbidUnauthorizedDeviceAllocatedMutation rejects a change by a user outside the allowlist.
 func forbidUnauthorizedDeviceAllocatedMutation(req admission.Request, newPod, oldPod *corev1.Pod) field.ErrorList {
+	if !deviceAllocatedAnnotationChanged(newPod, oldPod) {
+		return nil
+	}
+	// Fail closed: an empty allowlist trusts no one.
+	if len(deviceAllocatedWriters) == 0 {
+		emptyDeviceAllocatedWritersWarning.Do(func() {
+			klog.Warningf("device-allocated admission: no trusted writers are set, so every change to the %s annotation fails the check; check that SetupDeviceAllocatedAdmission ran",
+				extension.AnnotationDeviceAllocated)
+		})
+	}
+	if slices.Contains(deviceAllocatedWriters, req.UserInfo.Username) {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(
+		field.NewPath("metadata", "annotations").Key(extension.AnnotationDeviceAllocated),
+		fmt.Sprintf("user %q is not a trusted writer", req.UserInfo.Username),
+	)}
+}
+
+// deviceAllocatedAnnotationChanged reports whether the annotation is added, removed, or changed byte for byte.
+func deviceAllocatedAnnotationChanged(newPod, oldPod *corev1.Pod) bool {
 	var oldValue, newValue string
 	var oldFound, newFound bool
 	if oldPod != nil {
@@ -142,15 +203,5 @@ func forbidUnauthorizedDeviceAllocatedMutation(req admission.Request, newPod, ol
 	if newPod != nil {
 		newValue, newFound = newPod.Annotations[extension.AnnotationDeviceAllocated]
 	}
-	if oldFound == newFound && oldValue == newValue {
-		return nil
-	}
-	// Fail closed: an empty allowlist trusts no one.
-	if slices.Contains(deviceAllocatedWriters, req.UserInfo.Username) {
-		return nil
-	}
-	return field.ErrorList{field.Forbidden(
-		field.NewPath("annotations", extension.AnnotationDeviceAllocated),
-		fmt.Sprintf("user %q is not a trusted writer", req.UserInfo.Username),
-	)}
+	return oldFound != newFound || oldValue != newValue
 }

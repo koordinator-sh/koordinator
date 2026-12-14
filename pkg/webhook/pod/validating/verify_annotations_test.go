@@ -17,14 +17,19 @@ limitations under the License.
 package validating
 
 import (
+	"bytes"
 	"context"
 	"flag"
+	"io"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/time/rate"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -32,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -264,6 +270,9 @@ func TestForbidUnauthorizedDeviceAllocatedMutation(t *testing.T) {
 				if errs[0].Type != field.ErrorTypeForbidden {
 					t.Errorf("expected a Forbidden error, got type %q", errs[0].Type)
 				}
+				if want := "metadata.annotations[" + extension.AnnotationDeviceAllocated + "]"; errs[0].Field != want {
+					t.Errorf("expected field %q, got %q", want, errs[0].Field)
+				}
 				if !strings.Contains(errs[0].Detail, strconv.Quote(tt.username)) {
 					t.Errorf("expected the error to name user %q, got %q", tt.username, errs[0].Detail)
 				}
@@ -294,28 +303,81 @@ func TestDeviceAllocatedValidatingPod(t *testing.T) {
 	defer func() { deviceAllocatedWriters, DeviceAllocatedAdmissionDryRun = oldWriters, oldDryRun }()
 	h := &PodValidatingHandler{}
 
-	t.Run("feature gate disabled allows the mutation", func(t *testing.T) {
+	decisions := []string{webhookmetrics.DecisionUnchanged, webhookmetrics.DecisionOutOfScope, webhookmetrics.DecisionAllowedByUserName, webhookmetrics.DecisionDenied, webhookmetrics.DecisionDryRun}
+	// counted returns how much each decision grew while fn ran.
+	counted := func(fn func()) map[string]float64 {
+		before := map[string]float64{}
+		for _, d := range decisions {
+			before[d] = testutil.ToFloat64(webhookmetrics.DeviceAllocatedAdmissionDecisions.WithLabelValues(d))
+		}
+		fn()
+		delta := map[string]float64{}
+		for _, d := range decisions {
+			if n := testutil.ToFloat64(webhookmetrics.DeviceAllocatedAdmissionDecisions.WithLabelValues(d)) - before[d]; n != 0 {
+				delta[d] = n
+			}
+		}
+		return delta
+	}
+
+	t.Run("feature gate disabled allows the mutation and counts nothing", func(t *testing.T) {
 		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, false)()
 		newPod, oldPod := annotated()
-		if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod); !allowed || err != nil {
-			t.Fatalf("gate off: want allowed, got allowed=%v err=%v", allowed, err)
+		delta := counted(func() {
+			if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod); !allowed || err != nil {
+				t.Fatalf("gate off: want allowed, got allowed=%v err=%v", allowed, err)
+			}
+		})
+		if len(delta) != 0 {
+			t.Errorf("gate off: want no decision counted, got %v", delta)
+		}
+	})
+
+	t.Run("feature gate enabled counts an unchanged annotation", func(t *testing.T) {
+		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
+		newPod, _ := annotated()
+		delta := counted(func() {
+			if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, newPod.DeepCopy()); !allowed || err != nil {
+				t.Fatalf("unchanged: want allowed, got allowed=%v err=%v", allowed, err)
+			}
+		})
+		if want := map[string]float64{webhookmetrics.DecisionUnchanged: 1}; !reflect.DeepEqual(delta, want) {
+			t.Errorf("unchanged: want %v, got %v", want, delta)
+		}
+	})
+
+	t.Run("feature gate enabled counts a trusted writer as allowed", func(t *testing.T) {
+		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
+		newPod, oldPod := annotated()
+		req := request(admissionv1.Update)
+		req.UserInfo.Username = deviceAllocatedWriters[0]
+		delta := counted(func() {
+			if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), req, newPod, oldPod); !allowed || err != nil {
+				t.Fatalf("trusted writer: want allowed, got allowed=%v err=%v", allowed, err)
+			}
+		})
+		if want := map[string]float64{webhookmetrics.DecisionAllowedByUserName: 1}; !reflect.DeepEqual(delta, want) {
+			t.Errorf("trusted writer: want %v, got %v", want, delta)
 		}
 	})
 
 	t.Run("feature gate enabled rejects an untrusted mutation and names the user", func(t *testing.T) {
 		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
-		counter := webhookmetrics.DeviceAllocatedAdmissionDecisions.WithLabelValues(webhookmetrics.DecisionDenied)
-		before := testutil.ToFloat64(counter)
 		newPod, oldPod := annotated()
-		allowed, reason, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod)
+		var allowed bool
+		var reason string
+		var err error
+		delta := counted(func() {
+			allowed, reason, err = h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod)
+		})
 		if allowed || err == nil {
 			t.Fatalf("gate on: want rejected, got allowed=%v err=%v", allowed, err)
 		}
 		if !strings.Contains(reason, strconv.Quote(user)) {
 			t.Errorf("expected the reason to name user %q, got %q", user, reason)
 		}
-		if got := testutil.ToFloat64(counter) - before; got != 1 {
-			t.Errorf("gate on: want 1 counted denial, got %v", got)
+		if want := map[string]float64{webhookmetrics.DecisionDenied: 1}; !reflect.DeepEqual(delta, want) {
+			t.Errorf("gate on: want %v, got %v", want, delta)
 		}
 	})
 
@@ -323,8 +385,13 @@ func TestDeviceAllocatedValidatingPod(t *testing.T) {
 		t.Run(string(op)+" is not checked", func(t *testing.T) {
 			defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
 			newPod, oldPod := annotated()
-			if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(op), newPod, oldPod); !allowed || err != nil {
-				t.Fatalf("%s: want allowed, got allowed=%v err=%v", op, allowed, err)
+			delta := counted(func() {
+				if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(op), newPod, oldPod); !allowed || err != nil {
+					t.Fatalf("%s: want allowed, got allowed=%v err=%v", op, allowed, err)
+				}
+			})
+			if want := map[string]float64{webhookmetrics.DecisionOutOfScope: 1}; !reflect.DeepEqual(delta, want) {
+				t.Errorf("%s: want %v, got %v", op, want, delta)
 			}
 		})
 	}
@@ -333,14 +400,14 @@ func TestDeviceAllocatedValidatingPod(t *testing.T) {
 		defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
 		DeviceAllocatedAdmissionDryRun = true
 		defer func() { DeviceAllocatedAdmissionDryRun = false }()
-		counter := webhookmetrics.DeviceAllocatedAdmissionDecisions.WithLabelValues(webhookmetrics.DecisionDryRun)
-		before := testutil.ToFloat64(counter)
 		newPod, oldPod := annotated()
-		if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod); !allowed || err != nil {
-			t.Fatalf("dry-run: want allowed, got allowed=%v err=%v", allowed, err)
-		}
-		if got := testutil.ToFloat64(counter) - before; got != 1 {
-			t.Errorf("dry-run: want 1 counted would-be denial, got %v", got)
+		delta := counted(func() {
+			if allowed, _, err := h.deviceAllocatedValidatingPod(t.Context(), request(admissionv1.Update), newPod, oldPod); !allowed || err != nil {
+				t.Fatalf("dry-run: want allowed, got allowed=%v err=%v", allowed, err)
+			}
+		})
+		if want := map[string]float64{webhookmetrics.DecisionDryRun: 1}; !reflect.DeepEqual(delta, want) {
+			t.Errorf("dry-run: want %v, got %v", want, delta)
 		}
 	})
 }
@@ -483,5 +550,107 @@ func TestDeviceAllocatedAnnotationThroughHandle(t *testing.T) {
 				t.Errorf("want allowed=%v, got %v: %v", tt.wantAllowed, resp.Allowed, resp.Result)
 			}
 		})
+	}
+}
+
+// captureKlogWarnings returns the warnings fn writes to klog, one line per call.
+func captureKlogWarnings(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	klog.LogToStderr(false)
+	// klog copies warnings to INFO too; drop INFO so each warning counts once.
+	klog.SetOutputBySeverity("INFO", io.Discard)
+	klog.SetOutputBySeverity("WARNING", &buf)
+	defer func() {
+		klog.SetOutput(os.Stderr)
+		klog.LogToStderr(true)
+	}()
+	fn()
+	klog.Flush()
+	return buf.String()
+}
+
+func TestDeviceAllocatedWriterWarning(t *testing.T) {
+	tests := []struct {
+		writer   string
+		wantWarn bool
+	}{
+		{writer: "system:serviceaccount:koordinator-system:koord-scheduler"},
+		{writer: "system:kube-scheduler"},
+		{writer: "koord-scheduler", wantWarn: true},
+		{writer: "koordinator-system:koord-scheduler", wantWarn: true},
+		{writer: "serviceaccount:koordinator-system:koord-scheduler", wantWarn: true},
+		{writer: "system:serviceaccount:koord-scheduler", wantWarn: true},
+		{writer: "system:serviceaccount:koordinator-system:", wantWarn: true},
+		{writer: "system:serviceaccount:koordinator-system:koord-scheduler:extra", wantWarn: true},
+		{writer: "system:serviceaccounts:koordinator-system", wantWarn: true},
+		{writer: "system:serviceaccounts", wantWarn: true},
+		{writer: "system:authenticated", wantWarn: true},
+		{writer: "system:node:worker-1"},
+		{writer: "system:serviceaccount", wantWarn: true},
+		{writer: "system:nodes", wantWarn: true},
+		{writer: "system:bootstrappers", wantWarn: true},
+		{writer: "system:anonymous", wantWarn: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.writer, func(t *testing.T) {
+			if got := deviceAllocatedWriterWarning(tt.writer); (got != "") != tt.wantWarn {
+				t.Errorf("want warning %v, got %q", tt.wantWarn, got)
+			}
+		})
+	}
+}
+
+func TestSetupDeviceAllocatedAdmissionWarnsOnSuspiciousWriters(t *testing.T) {
+	defer utilfeature.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DeviceAllocatedAnnotationProtection, true)()
+	oldFlag, oldWriters := DeviceAllocatedTrustedWriters, deviceAllocatedWriters
+	defer func() { DeviceAllocatedTrustedWriters, deviceAllocatedWriters = oldFlag, oldWriters }()
+
+	DeviceAllocatedTrustedWriters = "system:serviceaccount:koordinator-system:koord-scheduler,koord-scheduler"
+	out := captureKlogWarnings(t, func() {
+		if err := SetupDeviceAllocatedAdmission(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+	if !strings.Contains(out, `trusted writer "koord-scheduler"`) {
+		t.Errorf("want a warning for the bare account name, got %q", out)
+	}
+	if strings.Contains(out, `trusted writer "system:serviceaccount:koordinator-system:koord-scheduler"`) {
+		t.Errorf("want no warning for a service account username, got %q", out)
+	}
+}
+
+func TestEmptyDeviceAllocatedWritersWarnsOncePerInterval(t *testing.T) {
+	oldWriters, oldWarning := deviceAllocatedWriters, emptyDeviceAllocatedWritersWarning
+	defer func() { deviceAllocatedWriters, emptyDeviceAllocatedWritersWarning = oldWriters, oldWarning }()
+	deviceAllocatedWriters = nil
+	emptyDeviceAllocatedWritersWarning = &rate.Sometimes{Interval: time.Minute}
+
+	newPod := &corev1.Pod{}
+	newPod.Annotations = map[string]string{extension.AnnotationDeviceAllocated: `{"gpu":[{"minor":0}]}`}
+	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		UserInfo: authenticationv1.UserInfo{Username: "system:serviceaccount:koordinator-system:koord-scheduler"},
+	}}
+	out := captureKlogWarnings(t, func() {
+		for range 3 {
+			if errs := forbidUnauthorizedDeviceAllocatedMutation(req, newPod, &corev1.Pod{}); len(errs) != 1 {
+				t.Fatalf("an empty allowlist must deny, got %v", errs)
+			}
+		}
+	})
+	if got := strings.Count(out, "no trusted writers are set"); got != 1 {
+		t.Errorf("want 1 warning for 3 denials within a minute, got %d in %q", got, out)
+	}
+
+	// After the interval the warning comes back, so it is rate limited and not logged only once.
+	emptyDeviceAllocatedWritersWarning = &rate.Sometimes{Interval: time.Millisecond}
+	out = captureKlogWarnings(t, func() {
+		for range 2 {
+			_ = forbidUnauthorizedDeviceAllocatedMutation(req, newPod, &corev1.Pod{})
+			time.Sleep(2 * time.Millisecond)
+		}
+	})
+	if got := strings.Count(out, "no trusted writers are set"); got != 2 {
+		t.Errorf("want 2 warnings across 2 intervals, got %d in %q", got, out)
 	}
 }

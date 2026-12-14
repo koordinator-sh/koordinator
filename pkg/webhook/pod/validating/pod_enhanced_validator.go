@@ -93,6 +93,8 @@ func InitFlags(fs *flag.FlagSet) {
 		DeviceAllocatedTrustedWriters, "Comma-separated exact UserInfo.Username values allowed to set, change, or remove the "+
 			extension.AnnotationDeviceAllocated+" annotation. Must not be empty when the DeviceAllocatedAnnotationProtection "+
 			"feature gate is enabled. Defaults to the koord-scheduler service account in the install namespace. "+
+			"The annotation value is compared byte for byte, so a component that rewrites the same allocation with another "+
+			"field order, whitespace, or extra fields changes it and must be listed. "+
 			"Pods in namespaces with a control-plane label are not checked.")
 	fs.BoolVar(&DeviceAllocatedAdmissionDryRun, "device-allocated-admission-dry-run", DeviceAllocatedAdmissionDryRun,
 		"If true, device-allocated admission allows all requests, but would-be denials are logged and recorded as metrics.")

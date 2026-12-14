@@ -23,7 +23,7 @@ import (
 )
 
 func TestRecordDeviceAllocatedAdmissionDecision(t *testing.T) {
-	for _, decision := range []string{DecisionDenied, DecisionDryRun} {
+	for _, decision := range []string{DecisionUnchanged, DecisionOutOfScope, DecisionAllowedByUserName, DecisionDenied, DecisionDryRun} {
 		t.Run(decision, func(t *testing.T) {
 			counter := DeviceAllocatedAdmissionDecisions.WithLabelValues(decision)
 			before := testutil.ToFloat64(counter)
