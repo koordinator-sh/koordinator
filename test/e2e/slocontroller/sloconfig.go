@@ -175,23 +175,34 @@ func restoreSLOConfigData(f *framework.Framework, namespace, name string, action
 	framework.ExpectNoError(err)
 
 	newConfigMap := configMap.DeepCopy()
-	if action.restoreNil {
-		newConfigMap.Data = nil
-	} else {
-		if newConfigMap.Data == nil {
-			// Something replaced Data while the spec ran; restoring into a nil
-			// map is what panicked before this helper existed.
-			newConfigMap.Data = map[string]string{}
-		}
-		for k, v := range action.restoreData {
-			newConfigMap.Data[k] = v
-		}
-		for _, k := range action.removeKeys {
-			delete(newConfigMap.Data, k)
-		}
-	}
+	newConfigMap.Data = restoredSLOConfigData(configMap.Data, action)
 
 	restored, err := f.ClientSet.CoreV1().ConfigMaps(namespace).Update(context.TODO(), newConfigMap, metav1.UpdateOptions{})
 	framework.ExpectNoError(err)
 	framework.Logf("finish rollback updating slo-controller-config, final data: %v", restored.Data)
+}
+
+// restoredSLOConfigData returns the Data to write back on cleanup, given the
+// Data the ConfigMap holds now.
+//
+// Like planSLOConfigData it makes no API calls, so the rollback can be tested
+// without a cluster. It builds a new map rather than writing into current:
+// current is nil when something replaced Data while the spec ran, and writing
+// into a nil map is what panicked before this helper existed.
+func restoredSLOConfigData(current map[string]string, action sloConfigAction) map[string]string {
+	if action.restoreNil {
+		return nil
+	}
+
+	restored := make(map[string]string, len(current)+len(action.restoreData))
+	for k, v := range current {
+		restored[k] = v
+	}
+	for k, v := range action.restoreData {
+		restored[k] = v
+	}
+	for _, k := range action.removeKeys {
+		delete(restored, k)
+	}
+	return restored
 }

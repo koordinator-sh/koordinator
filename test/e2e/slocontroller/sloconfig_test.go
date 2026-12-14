@@ -174,3 +174,126 @@ func TestPlanSLOConfigDataNilNeverWritesNilMap(t *testing.T) {
 	// The assignment that used to panic.
 	action.newData["another"] = "value"
 }
+
+func TestRestoredSLOConfigData(t *testing.T) {
+	tests := []struct {
+		name    string
+		current map[string]string
+		action  sloConfigAction
+		want    map[string]string
+	}{
+		{
+			// Something cleared Data while the spec ran. The old values must
+			// come back, and the rollback must not write into the nil map.
+			name:    "existing values come back after Data was cleared",
+			current: nil,
+			action: sloConfigAction{
+				needUpdate:  true,
+				restoreData: map[string]string{testKey: "old"},
+			},
+			want: map[string]string{testKey: "old"},
+		},
+		{
+			name:    "Data that was nil is put back to nil",
+			current: map[string]string{testKey: "wanted"},
+			action: sloConfigAction{
+				needUpdate: true,
+				restoreNil: true,
+			},
+			want: nil,
+		},
+		{
+			name:    "keys that were absent are removed",
+			current: map[string]string{testKey: "wanted", "other-config": "keep"},
+			action: sloConfigAction{
+				needUpdate:  true,
+				restoreData: map[string]string{},
+				removeKeys:  []string{testKey},
+			},
+			want: map[string]string{"other-config": "keep"},
+		},
+		{
+			name:    "a changed value is restored and unrelated keys are kept",
+			current: map[string]string{testKey: "wanted", "other-config": "keep"},
+			action: sloConfigAction{
+				needUpdate:  true,
+				restoreData: map[string]string{testKey: "old"},
+			},
+			want: map[string]string{testKey: "old", "other-config": "keep"},
+		},
+		{
+			// The key to drop is already gone along with the rest of Data.
+			name:    "removing a key from cleared Data does not panic",
+			current: nil,
+			action: sloConfigAction{
+				needUpdate:  true,
+				restoreData: map[string]string{},
+				removeKeys:  []string{testKey},
+			},
+			want: map[string]string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := restoredSLOConfigData(tt.current, tt.action)
+			// DeepEqual tells a nil map from an empty one, so this also checks
+			// that only restoreNil gives back nil.
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("restoredSLOConfigData() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSLOConfigDataRoundTrip applies the plan and then the rollback, and checks
+// the ConfigMap ends up with exactly the Data it started with: nil stays nil,
+// absent keys stay absent and unrelated keys survive.
+func TestSLOConfigDataRoundTrip(t *testing.T) {
+	wanted := map[string]string{testKey: "wanted"}
+	tests := []struct {
+		name     string
+		original map[string]string
+	}{
+		{name: "nil data", original: nil},
+		{name: "empty data", original: map[string]string{}},
+		{name: "different value", original: map[string]string{testKey: "old"}},
+		{name: "different value with unrelated keys", original: map[string]string{testKey: "old", "other-config": "keep"}},
+		{name: "key absent with unrelated keys", original: map[string]string{"other-config": "keep"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			action := planSLOConfigData(tt.original, wanted)
+			if !action.needUpdate {
+				t.Fatalf("expected an update for %#v", tt.original)
+			}
+
+			got := restoredSLOConfigData(action.newData, action)
+
+			if !reflect.DeepEqual(got, tt.original) {
+				t.Errorf("after rollback Data = %#v, want the original %#v", got, tt.original)
+			}
+		})
+	}
+}
+
+// TestRestoredSLOConfigDataDoesNotMutateInput pins that the rollback builds a
+// new map instead of writing into the Data it read from the cluster.
+func TestRestoredSLOConfigDataDoesNotMutateInput(t *testing.T) {
+	current := map[string]string{testKey: "wanted", "other-config": "keep"}
+	action := sloConfigAction{
+		needUpdate:  true,
+		restoreData: map[string]string{testKey: "old"},
+	}
+
+	got := restoredSLOConfigData(current, action)
+
+	if current[testKey] != "wanted" {
+		t.Errorf("input was mutated: %s = %q, want %q", testKey, current[testKey], "wanted")
+	}
+	got["other-config"] = "changed"
+	if current["other-config"] != "keep" {
+		t.Errorf("result aliases the input map: other-config = %q", current["other-config"])
+	}
+}
