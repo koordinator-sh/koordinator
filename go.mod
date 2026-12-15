@@ -1,6 +1,6 @@
 module github.com/koordinator-sh/koordinator
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/Mellanox/rdmamap v1.1.0
