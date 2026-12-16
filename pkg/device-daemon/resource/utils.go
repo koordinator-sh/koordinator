@@ -86,14 +86,7 @@ func GetXPUName(deviceType string) (string, error) {
 		}
 		klog.Infof("GetNPUName results: %s", string(output))
 
-		lines := strings.Split(string(output), "\n")
-		if len(lines) == 0 {
-			return "", fmt.Errorf("get npu name err, no npu name line")
-		}
-		fields := strings.Fields(lines[1])
-		// keep the format consistent with NVIDIA
-		results := fmt.Sprintf("%s-%s", fields[len(fields)-2], fields[len(fields)-1])
-		return results, nil
+		return parseNPUName(string(output))
 	case IX:
 		// ixsmi --query-gpu=gpu_name --format=csv,noheader --id=0 | sed -e 's/ /-/g'
 		klog.Info("GetIXName, start to get ix name")
@@ -150,6 +143,19 @@ func GetXPUName(deviceType string) (string, error) {
 	default:
 		return "", fmt.Errorf("get xpu name err, unsupported device type: %s", deviceType)
 	}
+}
+
+func parseNPUName(output string) (string, error) {
+	lines := strings.Split(output, "\n")
+	if len(lines) < 2 {
+		return "", fmt.Errorf("get npu name err, no npu name line")
+	}
+	fields := strings.Fields(lines[1])
+	if len(fields) < 2 {
+		return "", fmt.Errorf("get npu name err, expected at least two fields in the first device row")
+	}
+	// Keep the name format consistent with NVIDIA.
+	return strings.Join(fields[len(fields)-2:], "-"), nil
 }
 
 // GetXPUCount exec cmd in chroot to get xpu count
