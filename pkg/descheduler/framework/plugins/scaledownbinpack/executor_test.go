@@ -145,3 +145,27 @@ func TestEvictRankedPods_DryRun(t *testing.T) {
 	assert.Nil(t, status)
 	assert.Empty(t, evictor.evicted, "dry-run must not evict any pods")
 }
+
+func TestBalance_PatchesSkippedPodsOnNodesWithoutEligiblePods(t *testing.T) {
+	// A target pod blocked by the evictor on a node with no eligible pods must
+	// still receive the maximum deletion cost, replacing any stale lower value.
+	blocked := newTestPod("default", "blocked", "node1", "100m", "64Mi", nil)
+	blocked.Annotations = map[string]string{podDeletionCostAnnotation: "0"}
+	lister := &podsLister{data: map[string][]*corev1.Pod{"node1": {blocked}}}
+	fh, rec := makeTestHandle(t, lister)
+	rec.filterFunc = func(pod *corev1.Pod) bool { return pod.Name != "blocked" }
+
+	pl := &ScaleDownBinPack{
+		handle:    fh,
+		args:      defaultArgs(),
+		podFilter: rec.Filter,
+	}
+
+	status := pl.Balance(context.Background(), []*corev1.Node{newTestNode("node1", nil, "4", "8Gi")})
+	assert.Nil(t, status)
+	assert.Empty(t, pl.GetRankedPods())
+
+	updated, err := fh.ClientSet().CoreV1().Pods("default").Get(context.Background(), "blocked", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, strconv.Itoa(math.MaxInt32), updated.Annotations[podDeletionCostAnnotation])
+}
