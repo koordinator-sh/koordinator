@@ -31,9 +31,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	quotav1 "k8s.io/apiserver/pkg/quota/v1"
 	k8sfeature "k8s.io/apiserver/pkg/util/feature"
 	listercorev1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/util/retry"
 	resourceapi "k8s.io/component-helpers/resource"
 	"k8s.io/klog/v2"
 	fwktype "k8s.io/kube-scheduler/framework"
@@ -1630,29 +1632,38 @@ func (pl *Plugin) Bind(ctx context.Context, cycleState fwktype.CycleState, pod *
 	klog.V(4).InfoS("Attempting to bind reservation to node", "pod", klog.KObj(pod), "reservation", rName, "node", nodeName)
 
 	var reservation *schedulingv1alpha1.Reservation
-	err := util.RetryOnConflictOrTooManyRequests(func() error {
+	var lastErr error
+	err := wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
 		var err error
 		reservation, err = pl.rLister.Get(rName)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		// check if the reservation has been inactive
 		if reservationutil.IsReservationFailed(reservation) {
-			return errors.New(ErrReasonReservationInactive)
+			return false, errors.New(ErrReasonReservationInactive)
 		}
 
 		// mark reservation as available
 		reservation = reservation.DeepCopy()
 		if err = reservationutil.SetReservationAvailable(reservation, nodeName); err != nil {
-			return err
+			return false, err
 		}
-		_, err = pl.client.Reservations().UpdateStatus(context.TODO(), reservation, metav1.UpdateOptions{})
-		if err != nil {
-			klog.V(4).ErrorS(err, "failed to update reservation", "reservation", klog.KObj(reservation))
+		_, err = pl.client.Reservations().UpdateStatus(ctx, reservation, metav1.UpdateOptions{})
+		if err == nil {
+			return true, nil
 		}
-		return err
+		klog.V(4).ErrorS(err, "failed to update reservation", "reservation", klog.KObj(reservation))
+		if k8serrors.IsConflict(err) || k8serrors.IsTooManyRequests(err) {
+			lastErr = err
+			return false, nil
+		}
+		return false, err
 	})
+	if errors.Is(err, wait.ErrWaitTimeout) && lastErr != nil {
+		err = lastErr
+	}
 	if err != nil {
 		klog.Errorf("Failed to update bind Reservation %s, err: %v", rName, err)
 		return fwktype.AsStatus(err)
