@@ -53,8 +53,9 @@ type nodeResourceCollector struct {
 	appendableDB    metriccache.Appendable
 	metricDB        metriccache.MetricCache
 
-	lastNodeCPUStat    *framework.CPUStat
-	lastNodePerCPUStat *perCPUStat
+	lastNodeCPUStat      *framework.CPUStat
+	lastNodePerCPUStat   *perCPUStat
+	lastNodeCPUStealStat *framework.CPUStat
 
 	sharedState      *framework.SharedState
 	deviceCollectors map[string]framework.DeviceCollector
@@ -114,6 +115,8 @@ func (n *nodeResourceCollector) collectNodeResUsed() {
 		return
 	}
 	nodeMetrics = append(nodeMetrics, memUsageMetrics)
+
+	n.recordNodeCPUSteal(collectTime)
 
 	lastCPUStat := n.lastNodeCPUStat
 	n.lastNodeCPUStat = &framework.CPUStat{
@@ -178,6 +181,28 @@ func (n *nodeResourceCollector) collectNodeResUsed() {
 
 	klog.V(4).Infof("collectNodeResUsed finished, count %v, cpu[%v], mem[%v]",
 		len(nodeMetrics), cpuUsageValue, memUsageValue)
+}
+
+// recordNodeCPUSteal records the node CPU steal in cores. It does not affect the node usage collection.
+func (n *nodeResourceCollector) recordNodeCPUSteal(collectTime time.Time) {
+	currentStealTick, err := koordletutil.GetCPUStatStealTicks()
+	if err != nil {
+		klog.V(4).Infof("failed to get node cpu steal ticks, err: %s", err)
+		return
+	}
+	lastStealStat := n.lastNodeCPUStealStat
+	n.lastNodeCPUStealStat = &framework.CPUStat{
+		CPUTick:   currentStealTick,
+		Timestamp: collectTime,
+	}
+	if lastStealStat == nil || currentStealTick < lastStealStat.CPUTick {
+		return
+	}
+	periodTicks := system.GetPeriodTicks(lastStealStat.Timestamp, collectTime)
+	if periodTicks <= 0 {
+		return
+	}
+	metrics.RecordNodeStealCPU(float64(currentStealTick-lastStealStat.CPUTick) / periodTicks)
 }
 
 // collectNodeNUMAResUsed collects the per-NUMA node cpu and memory usage.

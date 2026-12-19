@@ -81,6 +81,81 @@ func Test_readTotalCPUStat(t *testing.T) {
 	}
 }
 
+func Test_readTotalCPUStealStat(t *testing.T) {
+	tests := []struct {
+		name      string
+		noFile    bool
+		content   string
+		wantUsage uint64
+		wantSteal uint64
+		wantErr   bool
+	}{
+		{
+			name:    "stat file not exist",
+			noFile:  true,
+			wantErr: true,
+		},
+		{
+			name:      "zero steal",
+			content:   "cpu  514003 37519 593580 1706155242 5134 45033 38832 0 0 0\ncpu0 9755 845 15540 26635869 3021 2312 9724 0 0 0\n",
+			wantUsage: 1228967,
+			wantSteal: 0,
+		},
+		{
+			name:      "non-zero steal is excluded from usage",
+			content:   "cpu  514003 37519 593580 1706155242 5134 45033 38832 61234 0 0\ncpu0 9755 845 15540 26635869 3021 2312 9724 30617 0 0\n",
+			wantUsage: 1228967,
+			wantSteal: 61234,
+		},
+		{
+			name:      "old format without steal",
+			content:   "cpu  514003 37519 593580 1706155242 5134 45033 38832\n",
+			wantUsage: 1228967,
+			wantSteal: 0,
+		},
+		{
+			name:    "short line",
+			content: "cpu  514003 37519 593580 1706155242\n",
+			wantErr: true,
+		},
+		{
+			name:    "bare cpu line",
+			content: "cpu\n",
+			wantErr: true,
+		},
+		{
+			name:    "bad steal field",
+			content: "cpu  514003 37519 593580 1706155242 5134 45033 38832 bad 0 0\n",
+			// the usage ticks do not read the steal field
+			wantUsage: 1228967,
+			wantErr:   true,
+		},
+		{
+			name:    "no summary cpu line",
+			content: "cpu0 9755 845 15540 26635869 3021 2312 9724 30617 0 0\nctxt 701110258\n",
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statPath := filepath.Join(t.TempDir(), "stat")
+			if !tt.noFile {
+				assert.NoError(t, os.WriteFile(statPath, []byte(tt.content), 0666))
+			}
+			assert.NotPanics(t, func() {
+				gotSteal, err := readTotalCPUStealStat(statPath)
+				assert.Equal(t, tt.wantErr, err != nil, "err: %v", err)
+				assert.Equal(t, tt.wantSteal, gotSteal)
+				gotUsage, err := readTotalCPUStat(statPath)
+				if tt.wantUsage > 0 {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, tt.wantUsage, gotUsage)
+			})
+		})
+	}
+}
+
 func Test_GetCPUStatUsageTicks(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Log("Ignore non-Linux environment")

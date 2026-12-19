@@ -72,6 +72,13 @@ var (
 		StabilityLevel: k8smetrics.ALPHA,
 	}, []string{NodeKey})
 
+	NodeStealCPU = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
+		Subsystem:      KoordletSubsystem,
+		Name:           "node_steal_cpu_cores",
+		Help:           "Number of cpu cores stolen from node by the hypervisor in realtime",
+		StabilityLevel: k8smetrics.ALPHA,
+	}, []string{NodeKey})
+
 	NodeUsedMemory = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
 		Subsystem:      KoordletSubsystem,
 		Name:           "node_used_memory_bytes",
@@ -88,6 +95,7 @@ var (
 		CollectNodeLocalStorageInfoStatus,
 		PodEviction,
 		NodeUsedCPU,
+		NodeStealCPU,
 		NodeUsedMemory,
 	}
 
@@ -162,6 +170,14 @@ func RecordNodeUsedCPU(value float64) {
 		return
 	}
 	NodeUsedCPU.With(labels).Set(value)
+}
+
+func RecordNodeStealCPU(value float64) {
+	labels := genNodeLabels()
+	if labels == nil {
+		return
+	}
+	NodeStealCPU.With(labels).Set(value)
 }
 
 func RecordNodeUsedMemory(value float64) {
