@@ -416,12 +416,6 @@ func (p *podAssignCache) OnDelete(obj interface{}) {
 // It returns false is nodeInfo is already deleted and caller should get a new nodeInfo and retry.
 // Unlock is called whether nodeInfo is locked before calling or not.
 func (n *nodeInfo) AddOrUpdatePod(pod *podAssignInfo, locked bool) bool {
-	if n.deleted {
-		if locked {
-			n.Unlock()
-		}
-		return false
-	}
 	if !locked {
 		n.Lock()
 	}
@@ -447,9 +441,6 @@ func (n *nodeInfo) AddOrUpdatePod(pod *podAssignInfo, locked bool) bool {
 }
 
 func (n *nodeInfo) DeletePod(name string, uid types.UID, p *podAssignCache) {
-	if n.deleted {
-		return
-	}
 	n.Lock()
 	defer n.Unlock()
 	if n.deleted {
@@ -518,12 +509,6 @@ func (p *podAssignCache) DeleteNodeMetric(name string) {
 // It returns false is nodeInfo is already deleted and caller should get a new nodeInfo and retry.
 // Unlock is called whether nodeInfo is locked before calling or not.
 func (n *nodeInfo) AddOrUpdateNodeMetric(metric *slov1alpha1.NodeMetric, p *podAssignCache, locked bool) bool {
-	if n.deleted {
-		if locked {
-			n.Unlock()
-		}
-		return false
-	}
 	var podUsages map[NamespacedName]ResourceVector
 	var prodPods sets.Set[NamespacedName]
 	var nodeUsage, prodUsage ResourceVector = nil, p.vectorizer.EmptyVec()
@@ -603,9 +588,6 @@ func (n *nodeInfo) AddOrUpdateNodeMetric(metric *slov1alpha1.NodeMetric, p *podA
 }
 
 func (n *nodeInfo) DeleteNodeMetric(name string, p *podAssignCache) {
-	if n.deleted {
-		return
-	}
 	n.Lock()
 	defer n.Unlock()
 	if n.deleted {

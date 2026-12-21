@@ -847,3 +847,21 @@ func TestNodeMetric(t *testing.T) {
 		})
 	}
 }
+
+func TestPodAssignCache_ConcurrentCleanup(t *testing.T) {
+	p := &podAssignCache{}
+	n, created := p.getOrCreateNodeInfo("node")
+	assert.True(t, created)
+
+	// An assignment can retain the old node while cleanup holds its lock.
+	accepted := make(chan bool, 1)
+	go func() {
+		accepted <- n.AddOrUpdatePod(&podAssignInfo{pod: st.MakePod().UID("pod").Obj()}, false)
+	}()
+	p.tryCleanup("node", n)
+	n.Unlock()
+
+	assert.False(t, <-accepted)
+	_, found := p.getNodeInfo("node")
+	assert.False(t, found)
+}
