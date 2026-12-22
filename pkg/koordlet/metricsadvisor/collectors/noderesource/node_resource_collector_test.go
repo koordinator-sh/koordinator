@@ -18,6 +18,7 @@ package noderesource
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -300,7 +301,9 @@ func Test_nodeResourceCollector_recordNodeCPUSteal(t *testing.T) {
 	testLastTime := testNow.Add(-time.Second)
 	// ticks of 0.5 cpu cores in one second
 	testStealTicks := uint64(0.5 * float64(time.Second) / system.Jiffies)
-	// notRecorded is set before each collection to detect whether the steal metric is recorded
+	// staleValue is set before each collection; a collection that cannot measure the interval must remove the series
+	// rather than leave this value exported
+	const staleValue = 7.0
 	const notRecorded = -1.0
 
 	tests := []struct {
@@ -361,7 +364,7 @@ func Test_nodeResourceCollector_recordNodeCPUSteal(t *testing.T) {
 			helper := system.NewFileTestUtil(t)
 			defer helper.Cleanup()
 			helper.WriteProcSubFileContents(system.ProcStatName, tt.procStat)
-			metrics.RecordNodeStealCPU(notRecorded)
+			metrics.RecordNodeStealCPU(staleValue)
 
 			c := &nodeResourceCollector{
 				lastNodeCPUStealStat: tt.lastStealStat,
@@ -369,9 +372,15 @@ func Test_nodeResourceCollector_recordNodeCPUSteal(t *testing.T) {
 			assert.NotPanics(t, func() {
 				c.recordNodeCPUSteal(testNow)
 			})
-			got, err := testutil.GetGaugeMetricValue(metrics.NodeStealCPU.WithLabelValues(testNode.Name))
-			assert.NoError(t, err)
-			assert.InDelta(t, tt.wantSteal, got, 0.01)
+			if tt.wantSteal == notRecorded {
+				// the series is removed: nothing is exported, in particular not the stale value
+				assert.NoError(t, testutil.CollectAndCompare(metrics.NodeStealCPU, strings.NewReader(""),
+					"koordlet_node_steal_cpu_cores"))
+			} else {
+				got, err := testutil.GetGaugeMetricValue(metrics.NodeStealCPU.WithLabelValues(testNode.Name))
+				assert.NoError(t, err)
+				assert.InDelta(t, tt.wantSteal, got, 0.01)
+			}
 			if tt.wantLastTick != nil {
 				assert.NotNil(t, c.lastNodeCPUStealStat)
 				assert.Equal(t, *tt.wantLastTick, c.lastNodeCPUStealStat.CPUTick)

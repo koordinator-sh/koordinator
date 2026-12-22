@@ -183,11 +183,14 @@ func (n *nodeResourceCollector) collectNodeResUsed() {
 		len(nodeMetrics), cpuUsageValue, memUsageValue)
 }
 
-// recordNodeCPUSteal records the node CPU steal in cores. It does not affect the node usage collection.
+// recordNodeCPUSteal records the node CPU steal in cores over the last collection interval. It does not affect the
+// node usage collection. When the interval cannot be measured (read error, first sample, decreased counter or invalid
+// period), the series is removed instead of keeping its previous value, so a stale value is never exported.
 func (n *nodeResourceCollector) recordNodeCPUSteal(collectTime time.Time) {
 	currentStealTick, err := koordletutil.GetCPUStatStealTicks()
 	if err != nil {
 		klog.V(4).Infof("failed to get node cpu steal ticks, err: %s", err)
+		metrics.ResetNodeStealCPU()
 		return
 	}
 	lastStealStat := n.lastNodeCPUStealStat
@@ -196,10 +199,12 @@ func (n *nodeResourceCollector) recordNodeCPUSteal(collectTime time.Time) {
 		Timestamp: collectTime,
 	}
 	if lastStealStat == nil || currentStealTick < lastStealStat.CPUTick {
+		metrics.ResetNodeStealCPU()
 		return
 	}
 	periodTicks := system.GetPeriodTicks(lastStealStat.Timestamp, collectTime)
 	if periodTicks <= 0 {
+		metrics.ResetNodeStealCPU()
 		return
 	}
 	metrics.RecordNodeStealCPU(float64(currentStealTick-lastStealStat.CPUTick) / periodTicks)

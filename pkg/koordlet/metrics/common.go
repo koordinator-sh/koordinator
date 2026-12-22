@@ -75,7 +75,7 @@ var (
 	NodeStealCPU = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
 		Subsystem:      KoordletSubsystem,
 		Name:           "node_steal_cpu_cores",
-		Help:           "Number of cpu cores stolen from node by the hypervisor in realtime",
+		Help:           "Number of cpu cores stolen from node by the hypervisor in the last collection interval, absent while it cannot be measured",
 		StabilityLevel: k8smetrics.ALPHA,
 	}, []string{NodeKey})
 
@@ -178,6 +178,15 @@ func RecordNodeStealCPU(value float64) {
 		return
 	}
 	NodeStealCPU.With(labels).Set(value)
+}
+
+// ResetNodeStealCPU removes the node steal series, so that a value is exported only while it is measured.
+func ResetNodeStealCPU() {
+	labels := genNodeLabels()
+	if labels == nil {
+		return
+	}
+	NodeStealCPU.Delete(labels)
 }
 
 func RecordNodeUsedMemory(value float64) {
