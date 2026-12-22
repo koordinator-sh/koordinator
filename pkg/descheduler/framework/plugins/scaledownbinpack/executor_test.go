@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	deschedulerconfig "github.com/koordinator-sh/koordinator/pkg/descheduler/apis/config"
 	frameworkruntime "github.com/koordinator-sh/koordinator/pkg/descheduler/framework/runtime"
@@ -168,4 +169,40 @@ func TestBalance_PatchesSkippedPodsOnNodesWithoutEligiblePods(t *testing.T) {
 	updated, err := fh.ClientSet().CoreV1().Pods("default").Get(context.Background(), "blocked", metav1.GetOptions{})
 	assert.NoError(t, err)
 	assert.Equal(t, strconv.Itoa(math.MaxInt32), updated.Annotations[podDeletionCostAnnotation])
+}
+
+func TestBalance_DoesNotRepatchUnchangedPods(t *testing.T) {
+	blocked := newTestPod("default", "blocked", "node1", "100m", "64Mi", nil)
+	lister := &podsLister{data: map[string][]*corev1.Pod{"node1": {blocked}}}
+	fh, rec := makeTestHandle(t, lister)
+	rec.filterFunc = func(pod *corev1.Pod) bool { return pod.Name != "blocked" }
+
+	pl := &ScaleDownBinPack{
+		handle:    fh,
+		args:      defaultArgs(),
+		podFilter: rec.Filter,
+	}
+	nodes := []*corev1.Node{newTestNode("node1", nil, "4", "8Gi")}
+	client := fh.ClientSet().(*fake.Clientset)
+	countPatches := func() int {
+		n := 0
+		for _, action := range client.Actions() {
+			if action.GetVerb() == "patch" {
+				n++
+			}
+		}
+		return n
+	}
+
+	assert.Nil(t, pl.Balance(context.Background(), nodes))
+	assert.Equal(t, 1, countPatches())
+
+	// Feed the patched pod back to the lister, as the informer would.
+	updated, err := client.CoreV1().Pods("default").Get(context.Background(), "blocked", metav1.GetOptions{})
+	assert.NoError(t, err)
+	lister.data["node1"] = []*corev1.Pod{updated}
+	client.ClearActions()
+
+	assert.Nil(t, pl.Balance(context.Background(), nodes))
+	assert.Equal(t, 0, countPatches())
 }

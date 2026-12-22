@@ -100,6 +100,12 @@ func (pl *ScaleDownBinPack) evictRankedPods(ctx context.Context, ranked []Ranked
 }
 
 func (pl *ScaleDownBinPack) patchPodAnnotation(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, key, value string) error {
+	// Skip writes that would change nothing. The pod comes from the informer
+	// cache, so a stale read can suppress a needed write until the next cycle.
+	if pod.Annotations[key] == value {
+		return nil
+	}
+
 	patch := map[string]interface{}{
 		"metadata": map[string]interface{}{
 			"annotations": map[string]string{
