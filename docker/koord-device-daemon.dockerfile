@@ -1,4 +1,4 @@
-FROM --platform=$TARGETPLATFORM  golang:1.25 as build
+FROM --platform=$TARGETPLATFORM  golang:1.26.12 as build
 WORKDIR /go/src/github.com/koordinator-sh/koordinator
 
 ARG VERSION
