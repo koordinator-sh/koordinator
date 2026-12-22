@@ -19,6 +19,7 @@ package core
 import (
 	"context"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -489,6 +490,65 @@ func TestPermit(t *testing.T) {
 			timeout, status := mgr.Permit(ctx, tt.pod)
 			assert.Equal(t, tt.wantWaittime, timeout)
 			assert.Equal(t, tt.wantStatus, status)
+		})
+	}
+}
+
+// TestGangInit_ConcurrentWithScheduling initializes a gang from its PodGroup event while a scheduling
+// path reads the same gang, so the race detector can check that both sides hold gang.lock.
+func TestGangInit_ConcurrentWithScheduling(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(mgr *PodGroupManager, pod *corev1.Pod)
+	}{
+		{
+			name: "PreEnqueue",
+			run: func(mgr *PodGroupManager, pod *corev1.Pod) {
+				_ = mgr.PreEnqueue(context.TODO(), pod)
+			},
+		},
+		{
+			name: "basicGangRequirementsCheck",
+			run: func(mgr *PodGroupManager, pod *corev1.Pod) {
+				_ = mgr.basicGangRequirementsCheck(mgr.GetGangByPod(pod), pod)
+			},
+		},
+		{
+			name: "BeforePreFilter",
+			run: func(mgr *PodGroupManager, pod *corev1.Pod) {
+				cycleState := framework.NewCycleState()
+				frameworkext.InitDiagnosis(cycleState, pod)
+				_ = mgr.BeforePreFilter(context.TODO(), cycleState, pod)
+			},
+		},
+		{
+			name: "Permit",
+			run: func(mgr *PodGroupManager, pod *corev1.Pod) {
+				_, _ = mgr.Permit(context.TODO(), pod)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for i := 0; i < 200; i++ {
+				mgr := NewManagerForTest().pgMgr
+				pod := st.MakePod().Name("pod1").UID("pod1").Namespace("default").Label(v1alpha1.PodGroupLabel, "gangA").Obj()
+				mgr.cache.onPodAdd(pod)
+
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					mgr.cache.onPodGroupAdd(makePg("gangA", "default", 2, nil, nil))
+				}()
+				go func() {
+					defer wg.Done()
+					tt.run(mgr, pod)
+				}()
+				wg.Wait()
+
+				assert.True(t, mgr.GetGangByPod(pod).isGangInitialized())
+			}
 		})
 	}
 }
