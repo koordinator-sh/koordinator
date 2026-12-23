@@ -54,6 +54,7 @@ func TestInternalRegistryGathersAllInternalMetrics(t *testing.T) {
 			PodEvictionDetail.GetCounterVec().WithLabelValues("node", "namespace", "pod", "reason").Inc()
 		}},
 		{"koordlet_node_used_cpu_cores", func() { NodeUsedCPU.WithLabelValues("node").Set(1) }},
+		{"koordlet_node_steal_cpu_cores", func() { NodeStealCPU.WithLabelValues("node").Set(1) }},
 		{"koordlet_node_used_memory_bytes", func() { NodeUsedMemory.WithLabelValues("node").Set(1) }},
 
 		// cpu_suppress.go

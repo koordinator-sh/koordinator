@@ -62,6 +62,38 @@ func parseCPUStatUsageTicks(fieldStat []string, statPath string) (uint64, error)
 	return total, nil
 }
 
+func readTotalCPUStealStat(statPath string) (uint64, error) {
+	rawStats, err := os.ReadFile(statPath)
+	if err != nil {
+		return 0, err
+	}
+	stats := strings.Split(string(rawStats), "\n")
+	for _, stat := range stats {
+		fieldStat := strings.Fields(stat)
+		if len(fieldStat) > 0 && fieldStat[0] == "cpu" {
+			return parseCPUStatStealTicks(fieldStat, statPath)
+		}
+	}
+	return 0, fmt.Errorf("%s is illegally formatted", statPath)
+}
+
+// parseCPUStatStealTicks parses the steal ticks from the fields of a "cpu"/"cpuN" line in /proc/stat.
+// A line without the steal field (kernels before 2.6.11) has no steal and returns 0.
+func parseCPUStatStealTicks(fieldStat []string, statPath string) (uint64, error) {
+	if len(fieldStat) <= 7 {
+		return 0, fmt.Errorf("%s is illegally formatted", statPath)
+	}
+	// format: cpu $user $nice $system $idle $iowait $irq $softirq $steal
+	if len(fieldStat) <= 8 {
+		return 0, nil
+	}
+	v, err := strconv.ParseUint(fieldStat[8], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse node stat %v, err: %s", fieldStat, err)
+	}
+	return v, nil
+}
+
 // readPerCPUStat parses the per-CPU usage ticks from the "cpuN" lines in /proc/stat.
 func readPerCPUStat(statPath string) (map[int32]uint64, error) {
 	rawStats, err := os.ReadFile(statPath)
@@ -96,6 +128,13 @@ func readPerCPUStat(statPath string) (map[int32]uint64, error) {
 func GetCPUStatUsageTicks() (uint64, error) {
 	statPath := system.GetProcFilePath(system.ProcStatName)
 	return readTotalCPUStat(statPath)
+}
+
+// GetCPUStatStealTicks returns the node's CPU steal ticks, the time spent in other operating systems
+// when running in a virtualized environment.
+func GetCPUStatStealTicks() (uint64, error) {
+	statPath := system.GetProcFilePath(system.ProcStatName)
+	return readTotalCPUStealStat(statPath)
 }
 
 // GetPerCPUStatUsageTicks returns the CPU usage ticks of each logical CPU, keyed by the CPU ID.

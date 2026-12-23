@@ -18,6 +18,7 @@ package noderesource
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,8 +26,11 @@ import (
 	"go.uber.org/atomic"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/component-base/metrics/testutil"
 
 	"github.com/koordinator-sh/koordinator/pkg/koordlet/metriccache"
+	"github.com/koordinator-sh/koordinator/pkg/koordlet/metrics"
 	"github.com/koordinator-sh/koordinator/pkg/koordlet/metricsadvisor/framework"
 	"github.com/koordinator-sh/koordinator/pkg/koordlet/util"
 	"github.com/koordinator-sh/koordinator/pkg/koordlet/util/system"
@@ -286,6 +290,103 @@ Node 1 Shmem:                0 kB`
 	assert.Equal(t, 0, len(numaCPU))
 	assert.Equal(t, wantMemUsage0, numaMem[0].Value)
 	assert.Equal(t, wantMemUsage1, numaMem[1].Value)
+}
+
+func Test_nodeResourceCollector_recordNodeCPUSteal(t *testing.T) {
+	testNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
+	metrics.Register(testNode)
+	defer metrics.Register(nil)
+
+	testNow := time.Now()
+	testLastTime := testNow.Add(-time.Second)
+	// ticks of 0.5 cpu cores in one second
+	testStealTicks := uint64(0.5 * float64(time.Second) / system.Jiffies)
+	// staleValue is set before each collection; a collection that cannot measure the interval must remove the series
+	// rather than leave this value exported
+	const staleValue = 7.0
+	const notRecorded = -1.0
+
+	tests := []struct {
+		name          string
+		procStat      string
+		lastStealStat *framework.CPUStat
+		wantSteal     float64
+		wantLastTick  *uint64
+	}{
+		{
+			name:          "first collection only records the ticks",
+			procStat:      fmt.Sprintf("cpu  100 0 0 0 0 0 0 %d 0 0\n", testStealTicks),
+			lastStealStat: nil,
+			wantSteal:     notRecorded,
+			wantLastTick:  &testStealTicks,
+		},
+		{
+			name:          "non-zero steal",
+			procStat:      fmt.Sprintf("cpu  100 0 0 0 0 0 0 %d 0 0\n", 2*testStealTicks),
+			lastStealStat: &framework.CPUStat{CPUTick: testStealTicks, Timestamp: testLastTime},
+			wantSteal:     0.5,
+		},
+		{
+			name:          "zero steal",
+			procStat:      fmt.Sprintf("cpu  100 0 0 0 0 0 0 %d 0 0\n", testStealTicks),
+			lastStealStat: &framework.CPUStat{CPUTick: testStealTicks, Timestamp: testLastTime},
+			wantSteal:     0,
+		},
+		{
+			name:          "old format without steal",
+			procStat:      "cpu  100 0 0 0 0 0 0\n",
+			lastStealStat: &framework.CPUStat{CPUTick: 0, Timestamp: testLastTime},
+			wantSteal:     0,
+		},
+		{
+			name:          "steal ticks decreased",
+			procStat:      fmt.Sprintf("cpu  100 0 0 0 0 0 0 %d 0 0\n", testStealTicks),
+			lastStealStat: &framework.CPUStat{CPUTick: 2 * testStealTicks, Timestamp: testLastTime},
+			wantSteal:     notRecorded,
+			wantLastTick:  &testStealTicks,
+		},
+		{
+			name:          "invalid period",
+			procStat:      fmt.Sprintf("cpu  100 0 0 0 0 0 0 %d 0 0\n", 2*testStealTicks),
+			lastStealStat: &framework.CPUStat{CPUTick: testStealTicks, Timestamp: testNow},
+			wantSteal:     notRecorded,
+		},
+		{
+			name:          "illegal stat keeps the last ticks",
+			procStat:      "cpu  100 0 0\n",
+			lastStealStat: &framework.CPUStat{CPUTick: testStealTicks, Timestamp: testLastTime},
+			wantSteal:     notRecorded,
+			wantLastTick:  &testStealTicks,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			helper := system.NewFileTestUtil(t)
+			defer helper.Cleanup()
+			helper.WriteProcSubFileContents(system.ProcStatName, tt.procStat)
+			metrics.RecordNodeStealCPU(staleValue)
+
+			c := &nodeResourceCollector{
+				lastNodeCPUStealStat: tt.lastStealStat,
+			}
+			assert.NotPanics(t, func() {
+				c.recordNodeCPUSteal(testNow)
+			})
+			if tt.wantSteal == notRecorded {
+				// the series is removed: nothing is exported, in particular not the stale value
+				assert.NoError(t, testutil.CollectAndCompare(metrics.NodeStealCPU, strings.NewReader(""),
+					"koordlet_node_steal_cpu_cores"))
+			} else {
+				got, err := testutil.GetGaugeMetricValue(metrics.NodeStealCPU.WithLabelValues(testNode.Name))
+				assert.NoError(t, err)
+				assert.InDelta(t, tt.wantSteal, got, 0.01)
+			}
+			if tt.wantLastTick != nil {
+				assert.NotNil(t, c.lastNodeCPUStealStat)
+				assert.Equal(t, *tt.wantLastTick, c.lastNodeCPUStealStat.CPUTick)
+			}
+		})
+	}
 }
 
 type fakeDeviceCollector struct {
