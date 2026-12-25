@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	quotav1 "k8s.io/apiserver/pkg/quota/v1"
 )
 
 func TestPlugin_OnNodeAdd(t *testing.T) {
@@ -271,6 +272,36 @@ func TestPlugin_OnNodeDelete(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.totalRes, plugin.groupQuotaManager.GetClusterTotalResource())
+		})
+	}
+}
+
+func TestPlugin_OnNodeUpdate_UnexpectedObject(t *testing.T) {
+	node := defaultCreateNodeWithLabels("node1", nil)
+	updated := node.DeepCopy()
+	updated.ResourceVersion = "2"
+	updated.Status.Allocatable = createResourceList(200, 2000)
+
+	tests := []struct {
+		name   string
+		oldObj interface{}
+		newObj interface{}
+	}{
+		{name: "unexpected new object", oldObj: node, newObj: &corev1.Pod{}},
+		{name: "unexpected old object", oldObj: &corev1.Pod{}, newObj: updated},
+		{name: "nil objects"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := newQuotaStartupPlugin(t)
+			plugin.OnNodeAdd(node)
+			want := plugin.groupQuotaManager.GetClusterTotalResource()
+
+			assert.NotPanics(t, func() { plugin.OnNodeUpdate(tt.oldObj, tt.newObj) })
+			assert.Equal(t, want, plugin.groupQuotaManager.GetClusterTotalResource())
+
+			plugin.OnNodeUpdate(node, updated)
+			assert.True(t, quotav1.Equals(updated.Status.Allocatable, plugin.groupQuotaManager.GetClusterTotalResource()))
 		})
 	}
 }
