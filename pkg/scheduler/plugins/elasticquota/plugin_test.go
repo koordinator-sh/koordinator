@@ -2060,6 +2060,104 @@ func TestPlugin_QueueingHint_IsSchedulableAfterQuotaChanged_UnstructuredPayload(
 	assert.Equal(t, fwktype.QueueSkip, result)
 }
 
+type countingQuotaHookPlugin struct {
+	isQuotaUpdatedCalls int
+	isUpdated           bool
+}
+
+func (c *countingQuotaHookPlugin) GetKey() string { return "counting-hook" }
+func (c *countingQuotaHookPlugin) IsQuotaUpdated(_, _ *core.QuotaInfo, _ *v1alpha1.ElasticQuota) bool {
+	c.isQuotaUpdatedCalls++
+	return c.isUpdated
+}
+func (c *countingQuotaHookPlugin) PreQuotaUpdate(_, _ *core.QuotaInfo, _ *v1alpha1.ElasticQuota, _ *core.QuotaUpdateState) {
+}
+func (c *countingQuotaHookPlugin) PostQuotaUpdate(_, _ *core.QuotaInfo, _ *v1alpha1.ElasticQuota, _ *core.QuotaUpdateState) {
+}
+func (c *countingQuotaHookPlugin) OnPodUpdated(_ string, _, _ *corev1.Pod) {}
+func (c *countingQuotaHookPlugin) UpdateQuotaStatus(_, _ *v1alpha1.ElasticQuota) *v1alpha1.ElasticQuota {
+	return nil
+}
+func (c *countingQuotaHookPlugin) CheckPod(_ string, _ *corev1.Pod) error { return nil }
+
+func TestPlugin_QueueingHint_IsSchedulableAfterQuotaChanged_ShortCircuitUnrelatedQuota(t *testing.T) {
+	defer utilfeature.SetFeatureGateDuringTest(t, k8sfeature.DefaultMutableFeatureGate, features.MultiQuotaTree, true)()
+
+	newQuota := func(name string, labels map[string]string, cpu int64) *v1alpha1.ElasticQuota {
+		labels[extension.LabelQuotaTreeID] = "tree1"
+		return &v1alpha1.ElasticQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+			Spec: v1alpha1.ElasticQuotaSpec{
+				Max: MakeResourceList().CPU(cpu).Mem(cpu * 2).Obj(),
+				Min: MakeResourceList().CPU(cpu / 2).Mem(cpu).Obj(),
+			},
+		}
+	}
+
+	parentQuota := newQuota("parent", map[string]string{extension.LabelQuotaIsParent: "true"}, 100)
+	podQuota := newQuota("child1", map[string]string{extension.LabelQuotaParent: "parent"}, 20)
+	unrelatedQuota := newQuota("unrelated", map[string]string{}, 20)
+	unrelatedQuotaChanged := unrelatedQuota.DeepCopy()
+	unrelatedQuotaChanged.Spec.Max = MakeResourceList().CPU(40).Mem(80).Obj()
+	// Unconvertible unstructured payload: if FromUnstructured were called eagerly, it would fail and return Queue.
+	malformedUnrelatedUnstructured := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"metadata": map[string]interface{}{
+				"name":   "unrelated",
+				"labels": map[string]interface{}{extension.LabelQuotaTreeID: "tree1"},
+			},
+			"spec": map[string]interface{}{"max": "invalid"},
+		},
+	}
+
+	pod := MakePod("t1-ns1", "pod1").
+		Label(extension.LabelQuotaName, "child1").
+		Label(extension.LabelQuotaTreeID, "tree1").Obj()
+
+	tests := []struct {
+		name              string
+		enableCheckParent bool
+		clearSnapshot     bool
+		hookIsUpdated     bool
+		oldQ, newQ        interface{}
+		wantHint          fwktype.QueueingHint
+		wantHookCalls     int
+	}{
+		{"unrelated quota skips hook (parent check off)", false, false, true, unrelatedQuota, unrelatedQuota.DeepCopy(), fwktype.QueueSkip, 0},
+		{"unrelated quota skips hook (parent check on)", true, false, true, unrelatedQuota, unrelatedQuota.DeepCopy(), fwktype.QueueSkip, 0},
+		{"unrelated unstructured quota skips FromUnstructured", true, false, true, malformedUnrelatedUnstructured, malformedUnrelatedUnstructured.DeepCopy(), fwktype.QueueSkip, 0},
+		{"own quota unchanged invokes hook and skips", true, false, false, podQuota, podQuota.DeepCopy(), fwktype.QueueSkip, 1},
+		{"own quota updated via hook queues", true, false, true, podQuota, podQuota.DeepCopy(), fwktype.Queue, 1},
+		{"parent quota updated via hook queues", true, false, true, parentQuota, parentQuota.DeepCopy(), fwktype.Queue, 1},
+		{"missing snapshot with unchanged quota skips", true, true, false, unrelatedQuota, unrelatedQuota.DeepCopy(), fwktype.QueueSkip, 1},
+		{"missing snapshot with changed quota queues", true, true, false, unrelatedQuota, unrelatedQuotaChanged, fwktype.Queue, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gp := newPluginTestSuit(t, nil).createPlugin(t).(*Plugin)
+			gp.pluginArgs.EnableCheckParentQuota = tt.enableCheckParent
+			gp.OnQuotaAdd(parentQuota)
+			gp.OnQuotaAdd(podQuota)
+			gp.OnQuotaAdd(unrelatedQuota)
+			gp.updateQuotaSnapshot()
+
+			hook := &countingQuotaHookPlugin{isUpdated: tt.hookIsUpdated}
+			gp.GetGroupQuotaManagerForTree("tree1").SetHookPlugins([]core.QuotaHookPlugin{hook})
+			if tt.clearSnapshot {
+				gp.quotaSnapshotLock.Lock()
+				gp.quotaSnapshot = map[string]*core.QuotaSnapshot{}
+				gp.quotaSnapshotLock.Unlock()
+			}
+
+			got, err := gp.isSchedulableAfterQuotaChanged(klog.Background(), pod, tt.oldQ, tt.newQ)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.wantHint, got)
+			assert.Equal(t, tt.wantHookCalls, hook.isQuotaUpdatedCalls)
+		})
+	}
+}
+
 func TestPlugin_EventsToRegister(t *testing.T) {
 	tests := []struct {
 		name               string

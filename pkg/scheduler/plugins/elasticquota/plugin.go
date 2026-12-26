@@ -19,6 +19,7 @@ package elasticquota
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -391,14 +392,39 @@ func toElasticQuota(obj interface{}) *apiv1alpha1.ElasticQuota {
 	return quota
 }
 
+// extractQuotaMeta reads quota name and treeID directly without triggering
+// reflection-based FromUnstructured conversion on *unstructured.Unstructured payloads.
+func extractQuotaMeta(obj interface{}) (name, treeID string, ok bool) {
+	if obj == nil {
+		return "", "", false
+	}
+	if d, isDeleted := obj.(cache.DeletedFinalStateUnknown); isDeleted {
+		obj = d.Obj
+	}
+	switch t := obj.(type) {
+	case *apiv1alpha1.ElasticQuota:
+		if t == nil {
+			return "", "", false
+		}
+		return t.Name, extension.GetQuotaTreeID(t), true
+	case *unstructured.Unstructured:
+		if t == nil || t.Object == nil {
+			return "", "", false
+		}
+		treeID, _, _ = unstructured.NestedString(t.Object, "metadata", "labels", extension.LabelQuotaTreeID)
+		return t.GetName(), treeID, true
+	default:
+		return "", "", false
+	}
+}
+
 // isSchedulableAfterQuotaChanged determines if a pod becomes schedulable after quota is updated.
 // QueueAfterBackoff is default queueingHintFn behavior.
 func (g *Plugin) isSchedulableAfterQuotaChanged(logger klog.Logger, pod *corev1.Pod, oldObj, newObj interface{}) (fwktype.QueueingHint, error) {
-	originalQuota := toElasticQuota(oldObj)
-	modifiedQuota := toElasticQuota(newObj)
-
-	if originalQuota == nil || modifiedQuota == nil {
-		logger.V(5).Info("ElasticQuota QueueHint: Queue, originalQuota or modifiedQuota is nil",
+	_, _, oldOK := extractQuotaMeta(oldObj)
+	modifiedQuotaName, modifiedQuotaTreeID, newOK := extractQuotaMeta(newObj)
+	if !oldOK || !newOK {
+		logger.V(5).Info("ElasticQuota QueueHint: Queue, originalQuota or modifiedQuota is nil or invalid",
 			"pod", klog.KObj(pod))
 		return fwktype.Queue, nil
 	}
@@ -407,16 +433,24 @@ func (g *Plugin) isSchedulableAfterQuotaChanged(logger klog.Logger, pod *corev1.
 	podQuotaName, podTreeID := g.getPodAssociateQuotaNameAndTreeIDFromSnapshot(pod)
 	if podQuotaName == "" {
 		logger.V(5).Info("ElasticQuota QueueHint: QueueSkip, pod has no associated quota",
-			"pod", klog.KObj(pod), "modifiedQuota", modifiedQuota.Name)
+			"pod", klog.KObj(pod), "modifiedQuota", modifiedQuotaName)
 		return fwktype.QueueSkip, nil
 	}
 
 	// Check if modified quota is in the same tree as the pod
-	modifiedQuotaTreeID := extension.GetQuotaTreeID(modifiedQuota)
 	if modifiedQuotaTreeID != podTreeID {
 		logger.V(5).Info("ElasticQuota QueueHint: QueueSkip, modified quota is in a different tree",
 			"pod", klog.KObj(pod), "podQuota", podQuotaName, "podTreeID", podTreeID,
-			"modifiedQuota", modifiedQuota.Name, "modifiedQuotaTreeID", modifiedQuotaTreeID)
+			"modifiedQuota", modifiedQuotaName, "modifiedQuotaTreeID", modifiedQuotaTreeID)
+		return fwktype.QueueSkip, nil
+	}
+
+	// Short-circuit unrelated quotas before FromUnstructured conversion, QuotaInfo construction,
+	// or invoking change-detection hooks.
+	if !g.isQuotaOnPodPath(podTreeID, podQuotaName, modifiedQuotaName) {
+		logger.V(5).Info("ElasticQuota QueueHint: QueueSkip, modified quota is not on the pod's path to root",
+			"pod", klog.KObj(pod), "podQuota", podQuotaName, "modifiedQuota", modifiedQuotaName,
+			"enableCheckParentQuota", g.pluginArgs.EnableCheckParentQuota)
 		return fwktype.QueueSkip, nil
 	}
 
@@ -425,6 +459,14 @@ func (g *Plugin) isSchedulableAfterQuotaChanged(logger klog.Logger, pod *corev1.
 		logger.V(5).Info("ElasticQuota QueueHint: QueueSkip, no GroupQuotaManager for tree",
 			"pod", klog.KObj(pod), "podQuota", podQuotaName, "podTreeID", podTreeID)
 		return fwktype.QueueSkip, nil
+	}
+
+	originalQuota := toElasticQuota(oldObj)
+	modifiedQuota := toElasticQuota(newObj)
+	if originalQuota == nil || modifiedQuota == nil {
+		logger.V(5).Info("ElasticQuota QueueHint: Queue, failed to convert originalQuota or modifiedQuota",
+			"pod", klog.KObj(pod), "modifiedQuota", modifiedQuotaName)
+		return fwktype.Queue, nil
 	}
 
 	// Create quota info from original and modified quota
@@ -438,42 +480,26 @@ func (g *Plugin) isSchedulableAfterQuotaChanged(logger klog.Logger, pod *corev1.
 		return fwktype.QueueSkip, nil
 	}
 
-	// Quota has changed, check if modified quota is in the pod's path to root
-	if modifiedQuota.Name == podQuotaName {
-		// Modified quota is the pod's quota, allow queueing
-		logger.V(5).Info("ElasticQuota QueueHint: Queue, modified quota is the pod's quota",
-			"pod", klog.KObj(pod), "podQuota", podQuotaName)
-		return fwktype.Queue, nil
+	logger.V(5).Info("ElasticQuota QueueHint: Queue, modified quota is relevant and has meaningful change",
+		"pod", klog.KObj(pod), "podQuota", podQuotaName, "modifiedQuota", modifiedQuota.Name)
+	return fwktype.Queue, nil
+}
+
+// isQuotaOnPodPath reports whether targetQuotaName matches podQuotaName or, when
+// EnableCheckParentQuota is enabled, lies on podQuotaName's path to root
+// (conservatively returning true if the quota snapshot is unavailable).
+func (g *Plugin) isQuotaOnPodPath(treeID, podQuotaName, targetQuotaName string) bool {
+	if targetQuotaName == podQuotaName {
+		return true
 	}
-
-	// Modified quota is not the pod's quota, check if it's in the path to root
-	if g.pluginArgs.EnableCheckParentQuota {
-		snapshot, exists := g.getQuotaSnapshot(podTreeID)
-
-		if !exists || snapshot == nil {
-			logger.V(5).Info("ElasticQuota QueueHint: Queue, quota snapshot not found for tree",
-				"pod", klog.KObj(pod), "podQuota", podQuotaName, "podTreeID", podTreeID,
-				"modifiedQuota", modifiedQuota.Name)
-			return fwktype.Queue, nil
-		}
-
-		// Get the path from pod's quota to root using the snapshot
-		parentPath := snapshot.GetQuotaPathToRoot(podQuotaName)
-		for _, quotaNameInPath := range parentPath {
-			if quotaNameInPath == modifiedQuota.Name {
-				logger.V(5).Info("ElasticQuota QueueHint: Queue, modified quota is on the pod's path to root",
-					"pod", klog.KObj(pod), "podQuota", podQuotaName, "modifiedQuota", modifiedQuota.Name,
-					"parentPath", parentPath)
-				return fwktype.Queue, nil
-			}
-		}
+	if !g.pluginArgs.EnableCheckParentQuota {
+		return false
 	}
-
-	// Modified quota is not in the pod's path to root, skip
-	logger.V(5).Info("ElasticQuota QueueHint: QueueSkip, modified quota is not on the pod's path to root",
-		"pod", klog.KObj(pod), "podQuota", podQuotaName, "modifiedQuota", modifiedQuota.Name,
-		"enableCheckParentQuota", g.pluginArgs.EnableCheckParentQuota)
-	return fwktype.QueueSkip, nil
+	snapshot, exists := g.getQuotaSnapshot(treeID)
+	if !exists || snapshot == nil {
+		return true
+	}
+	return slices.Contains(snapshot.GetQuotaPathToRoot(podQuotaName), targetQuotaName)
 }
 
 // isSchedulableAfterPodDeletion determines if a pod becomes schedulable after another pod is deleted.
