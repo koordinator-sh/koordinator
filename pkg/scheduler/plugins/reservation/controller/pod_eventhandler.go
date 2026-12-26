@@ -29,8 +29,8 @@ func (c *Controller) onPodAdd(obj interface{}) {
 	if pod == nil {
 		return
 	}
-	rAllocated := c.enqueueIfPodBoundReservation(pod)
-	c.updatePod(pod, rAllocated)
+	c.updatePod(pod, getReservationAllocatedOfAssignedPod(pod))
+	c.enqueueIfPodBoundReservation(pod)
 }
 
 func (c *Controller) onPodUpdate(oldObj, newObj interface{}) {
@@ -43,11 +43,13 @@ func (c *Controller) onPodUpdate(oldObj, newObj interface{}) {
 		return
 	}
 	if newPod.Spec.NodeName != "" {
-		rAllocated := c.enqueueIfPodBoundReservation(newPod)
-		c.updatePod(newPod, rAllocated)
+		c.updatePod(newPod, getReservationAllocatedOfAssignedPod(newPod))
+		// The old pod may be bound to another reservation.
+		c.enqueueIfPodBoundReservation(oldPod)
+		c.enqueueIfPodBoundReservation(newPod)
 	} else if oldPod.Spec.NodeName != "" { // become unassigned, a special case for multi-scheduler
-		_ = c.enqueueIfPodBoundReservation(oldPod)
 		c.deletePod(oldPod)
+		c.enqueueIfPodBoundReservation(oldPod)
 	}
 }
 
@@ -62,13 +64,24 @@ func (c *Controller) onPodDelete(obj interface{}) {
 	if pod == nil {
 		return
 	}
-	_ = c.enqueueIfPodBoundReservation(pod)
 	c.deletePod(pod)
+	c.enqueueIfPodBoundReservation(pod)
 }
 
-// enqueueIfPodBoundReservation will enqueue the reservation and  return the reservation allocated
-// if the pod is bound to the reservation
+// enqueueIfPodBoundReservation will enqueue the reservation and return the reservation allocated
+// if the pod is bound to the reservation.
+// It must be called after the pod index is updated, otherwise the worker may sync the reservation with a stale index.
 func (c *Controller) enqueueIfPodBoundReservation(pod *corev1.Pod) *apiext.ReservationAllocated {
+	reservationAllocated := getReservationAllocatedOfAssignedPod(pod)
+	if reservationAllocated == nil {
+		return nil
+	}
+
+	c.queue.Add(getReservationKeyByAllocated(reservationAllocated))
+	return reservationAllocated
+}
+
+func getReservationAllocatedOfAssignedPod(pod *corev1.Pod) *apiext.ReservationAllocated {
 	if pod.Spec.NodeName == "" {
 		return nil
 	}
@@ -77,8 +90,6 @@ func (c *Controller) enqueueIfPodBoundReservation(pod *corev1.Pod) *apiext.Reser
 	if err != nil || reservationAllocated == nil || reservationAllocated.Name == "" {
 		return nil
 	}
-
-	c.queue.Add(getReservationKeyByAllocated(reservationAllocated))
 	return reservationAllocated
 }
 
@@ -105,6 +116,7 @@ func (c *Controller) updatePod(pod *corev1.Pod, rAllocated *apiext.ReservationAl
 		}
 	}
 	if rAllocated == nil {
+		delete(c.podToR, pod.UID)
 		return
 	}
 	c.podToR[pod.UID] = rAllocated.UID
