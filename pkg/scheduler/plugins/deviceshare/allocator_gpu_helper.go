@@ -193,7 +193,7 @@ func GetGPUPartitionIndexer(table apiext.GPUPartitionTable) GPUPartitionIndexer 
 			gpuPartitionIndexer[numberOfGPUs] = append(gpuPartitionIndexer[numberOfGPUs], partitionsOfAllocationScore)
 		}
 		sort.Slice(gpuPartitionIndexer[numberOfGPUs], func(i, j int) bool {
-			return gpuPartitionIndexer[numberOfGPUs][i].AllocationScore < gpuPartitionIndexer[numberOfGPUs][j].AllocationScore
+			return gpuPartitionIndexer[numberOfGPUs][i].AllocationScore > gpuPartitionIndexer[numberOfGPUs][j].AllocationScore
 		})
 	}
 	return gpuPartitionIndexer
