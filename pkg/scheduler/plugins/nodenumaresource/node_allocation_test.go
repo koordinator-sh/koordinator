@@ -96,6 +96,23 @@ func TestNodeAllocationAddCPUs(t *testing.T) {
 	assert.Equal(t, expectAllocatedCPUs, allocationState.allocatedCPUs)
 }
 
+func TestNodeAllocationAddNUMANodeResources(t *testing.T) {
+	numaNodeResources := []NUMANodeResource{
+		{Node: 1, Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}},
+		{Node: 2, Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
+	}
+	allocationState := NewNodeAllocation("test-node-1")
+	allocationState.addPodAllocation(&PodAllocation{
+		UID:               uuid.NewUUID(),
+		NUMANodeResources: numaNodeResources,
+	}, nil)
+
+	assert.Equal(t, map[int]*NUMANodeResource{
+		1: &numaNodeResources[0],
+		2: &numaNodeResources[1],
+	}, allocationState.allocatedResources)
+}
+
 func TestNodeAllocationStateReleaseCPUs(t *testing.T) {
 	cpuTopology := buildCPUTopologyForTest(2, 1, 4, 2)
 	for _, v := range cpuTopology.CPUDetails {
