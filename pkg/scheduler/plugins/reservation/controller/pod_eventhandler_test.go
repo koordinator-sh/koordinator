@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/informers"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 
 	apiext "github.com/koordinator-sh/koordinator/apis/extension"
 	koordfake "github.com/koordinator-sh/koordinator/pkg/client/clientset/versioned/fake"
@@ -263,4 +264,88 @@ func TestMultiplePodsOnNode(t *testing.T) {
 	assert.Equal(t, 1, len(c.getPodsOnNode("node1")))
 	assert.Equal(t, 0, len(c.getPodsOnReservation("ruid1")))
 	assert.Equal(t, 1, len(c.getPodsOnReservation("ruid2")))
+}
+
+// indexSnapshotQueue records how many pods are indexed for a reservation when its key is added.
+type indexSnapshotQueue struct {
+	workqueue.RateLimitingInterface
+	c    *Controller
+	keys map[string]int
+}
+
+func (q *indexSnapshotQueue) Add(item interface{}) {
+	key := item.(string)
+	_, uid, _ := parseReservationKey(key)
+	q.keys[key] = len(q.c.getPodsOnReservation(uid))
+	q.RateLimitingInterface.Add(item)
+}
+
+// TestPodEventHandlers_EnqueueAfterIndexUpdated verifies that every reservation whose accounting is changed
+// by a pod event is enqueued, and only after the index reflects the event.
+func TestPodEventHandlers_EnqueueAfterIndexUpdated(t *testing.T) {
+	podOnR1 := podWithReservation("p1", "pod1", "default", "node-1", "r1", "uid-1")
+	podOnR2 := podWithReservation("p1", "pod1", "default", "node-1", "r2", "uid-2")
+	podOnNone := podNoReservation("p1", "pod1", "default", "node-1")
+	podUnassigned := podWithReservation("p1", "pod1", "default", "", "r1", "uid-1")
+
+	tests := []struct {
+		name     string
+		existing *corev1.Pod
+		event    func(c *Controller)
+		want     map[string]int
+	}{
+		{
+			name:  "add",
+			event: func(c *Controller) { c.onPodAdd(podOnR1) },
+			want:  map[string]int{"r1/uid-1": 1},
+		},
+		{
+			name:     "delete",
+			existing: podOnR1,
+			event:    func(c *Controller) { c.onPodDelete(podOnR1) },
+			want:     map[string]int{"r1/uid-1": 0},
+		},
+		{
+			name:     "become unassigned",
+			existing: podOnR1,
+			event:    func(c *Controller) { c.onPodUpdate(podOnR1, podUnassigned) },
+			want:     map[string]int{"r1/uid-1": 0},
+		},
+		{
+			name:     "allocation moved to another reservation",
+			existing: podOnR1,
+			event:    func(c *Controller) { c.onPodUpdate(podOnR1, podOnR2) },
+			want:     map[string]int{"r1/uid-1": 0, "r2/uid-2": 1},
+		},
+		{
+			name:     "allocation removed",
+			existing: podOnR1,
+			event:    func(c *Controller) { c.onPodUpdate(podOnR1, podOnNone) },
+			want:     map[string]int{"r1/uid-1": 0},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestController(t)
+			if tt.existing != nil {
+				c.onPodAdd(tt.existing)
+			}
+			q := &indexSnapshotQueue{RateLimitingInterface: c.queue, c: c, keys: map[string]int{}}
+			c.queue = q
+			tt.event(c)
+			assert.Equal(t, tt.want, q.keys)
+		})
+	}
+}
+
+// TestUpdatePod_AllocationRemoved verifies that the reverse mapping is removed with the allocation.
+func TestUpdatePod_AllocationRemoved(t *testing.T) {
+	c := newTestController(t)
+	c.onPodAdd(podWithReservation("p1", "pod1", "default", "node-1", "r1", "uid-1"))
+	assert.Len(t, c.podToR, 1)
+
+	c.updatePod(podNoReservation("p1", "pod1", "default", "node-1"), nil)
+	assert.Empty(t, c.podToR)
+	assert.Empty(t, c.rToPod)
+	assert.Len(t, c.getPodsOnNode("node-1"), 1)
 }
