@@ -273,6 +273,12 @@ func (g *Plugin) PreFilter(ctx context.Context, cycleState fwktype.CycleState, p
 	podRequest = quotav1.Mask(podRequest, quotav1.ResourceNames(quotaInfo.CalculateInfo.Max))
 	used := quotav1.Add(podRequest, state.used)
 	if isLessEqual, exceedDimensions := quotav1.LessThanOrEqual(used, state.usedLimit); !isLessEqual {
+		if g.pluginArgs.EnableConciseRejectMessage {
+			klog.V(4).InfoS("Pod rejected by quota usage limit", "pod", klog.KObj(pod), "quotaName", quotaName,
+				"runtime", printResourceList(state.usedLimit), "used", printResourceList(state.used), "request", printResourceList(podRequest))
+			return nil, fwktype.NewStatus(fwktype.Unschedulable, fmt.Sprintf("Insufficient quotas, quotaName: %v, exceedDimensions: %v",
+				quotaName, sortedExceedDimensions(exceedDimensions)))
+		}
 		return nil, fwktype.NewStatus(fwktype.Unschedulable, fmt.Sprintf("Insufficient quotas, "+
 			"quotaName: %v, runtime: %v, used: %v, pod's request: %v, exceedDimensions: %v",
 			quotaName, printResourceList(state.usedLimit), printResourceList(state.used), printResourceList(podRequest), exceedDimensions))
@@ -283,6 +289,12 @@ func (g *Plugin) PreFilter(ctx context.Context, cycleState fwktype.CycleState, p
 		nonPreemptibleUsed := state.nonPreemptibleUsed
 		addNonPreemptibleUsed := quotav1.Add(podRequest, nonPreemptibleUsed)
 		if isLessEqual, exceedDimensions := quotav1.LessThanOrEqual(addNonPreemptibleUsed, quotaMin); !isLessEqual {
+			if g.pluginArgs.EnableConciseRejectMessage {
+				klog.V(4).InfoS("Pod rejected by non-preemptible quota limit", "pod", klog.KObj(pod), "quotaName", quotaName,
+					"min", printResourceList(quotaMin), "nonPreemptibleUsed", printResourceList(nonPreemptibleUsed), "request", printResourceList(podRequest))
+				return nil, fwktype.NewStatus(fwktype.Unschedulable, fmt.Sprintf("Insufficient non-preemptible quotas, quotaName: %v, exceedDimensions: %v",
+					quotaName, sortedExceedDimensions(exceedDimensions)))
+			}
 			return nil, fwktype.NewStatus(fwktype.Unschedulable, fmt.Sprintf("Insufficient non-preemptible quotas, "+
 				"quotaName: %v, min: %v, nonPreemptibleUsed: %v, pod's request: %v, exceedDimensions: %v",
 				quotaName, printResourceList(quotaMin), printResourceList(nonPreemptibleUsed), printResourceList(podRequest), exceedDimensions))

@@ -251,6 +251,11 @@ func (in *ElasticQuotaArgs) DeepCopyInto(out *ElasticQuotaArgs) {
 		*out = new(bool)
 		**out = **in
 	}
+	if in.EnableConciseRejectMessage != nil {
+		in, out := &in.EnableConciseRejectMessage, &out.EnableConciseRejectMessage
+		*out = new(bool)
+		**out = **in
+	}
 	if in.QuotaSnapshotUpdateInterval != nil {
 		in, out := &in.QuotaSnapshotUpdateInterval, &out.QuotaSnapshotUpdateInterval
 		*out = new(metav1.Duration)
