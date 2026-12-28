@@ -310,6 +310,11 @@ type ElasticQuotaArgs struct {
 	// EnableQueueHint if true, enables QueueHint optimization to filter unnecessary pod re-queuing events.
 	EnableQueueHint *bool `json:"enableQueueHint,omitempty"`
 
+	// EnableConciseRejectMessage if true, quota rejection messages only carry the quota name and
+	// exceeded dimensions; full quota usage details are logged at verbosity 4.
+	// Defaults to false.
+	EnableConciseRejectMessage *bool `json:"enableConciseRejectMessage,omitempty"`
+
 	// QuotaSnapshotUpdateInterval is the interval to update quota snapshot for QueueHint optimization.
 	// Defaults to 120 seconds if unspecified.
 	QuotaSnapshotUpdateInterval *metav1.Duration `json:"quotaSnapshotUpdateInterval,omitempty"`

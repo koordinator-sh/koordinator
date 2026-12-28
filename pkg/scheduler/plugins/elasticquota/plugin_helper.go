@@ -292,6 +292,12 @@ func (g *Plugin) checkQuotaRecursive(mgr *core.GroupQuotaManager, curQuotaName s
 
 	newUsed := quotav1.Mask(quotav1.Add(podRequest, quotaUsed), quotav1.ResourceNames(podRequest))
 	if isLessEqual, exceedDimensions := quotav1.LessThanOrEqual(newUsed, quotaUsedLimit); !isLessEqual {
+		if g.pluginArgs.EnableConciseRejectMessage {
+			klog.V(4).InfoS("Pod rejected by parent quota usage limit", "quotaNameTopo", quotaNameTopo,
+				"runtime", printResourceList(quotaUsedLimit), "used", printResourceList(quotaUsed), "request", printResourceList(podRequest))
+			return fwktype.NewStatus(fwktype.Unschedulable, fmt.Sprintf("Insufficient quotas, quotaNameTopo: %v, exceedDimensions: %v",
+				quotaNameTopo, sortedExceedDimensions(exceedDimensions)))
+		}
 		return fwktype.NewStatus(fwktype.Unschedulable, fmt.Sprintf("Insufficient quotas, "+
 			"quotaNameTopo: %v, runtime: %v, used: %v, pod's request: %v, exceedDimensions: %v", quotaNameTopo,
 			printResourceList(quotaUsedLimit), printResourceList(quotaUsed), printResourceList(podRequest), exceedDimensions))
@@ -313,6 +319,17 @@ func printResourceList(rl v1.ResourceList) string {
 		return res[i] < res[j]
 	})
 	return strings.Join(res, ",")
+}
+
+// sortedExceedDimensions keeps the rejection message stable across retries so
+// that an unchanged verdict does not trigger a pod status patch.
+func sortedExceedDimensions(dimensions []v1.ResourceName) []v1.ResourceName {
+	sorted := make([]v1.ResourceName, len(dimensions))
+	copy(sorted, dimensions)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i] < sorted[j]
+	})
+	return sorted
 }
 
 func (g *Plugin) getQuotaInfoUsedLimit(quotaInfo *core.QuotaInfo) v1.ResourceList {

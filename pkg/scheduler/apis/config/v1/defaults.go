@@ -80,6 +80,7 @@ var (
 	defaultEnableMinQuotaScale           = ptr.To[bool](true)
 	defaultDisableDefaultQuotaPreemption = ptr.To[bool](true)
 	defaultEnableQueueHint               = ptr.To[bool](false)
+	defaultEnableConciseRejectMessage    = ptr.To[bool](false)
 
 	defaultTimeout                     = 600 * time.Second
 	defaultControllerWorkers           = 1
@@ -230,6 +231,9 @@ func SetDefaults_ElasticQuotaArgs(obj *ElasticQuotaArgs) {
 	}
 	if obj.EnableQueueHint == nil {
 		obj.EnableQueueHint = defaultEnableQueueHint
+	}
+	if obj.EnableConciseRejectMessage == nil {
+		obj.EnableConciseRejectMessage = defaultEnableConciseRejectMessage
 	}
 	if obj.QuotaSnapshotUpdateInterval == nil {
 		obj.QuotaSnapshotUpdateInterval = &metav1.Duration{
