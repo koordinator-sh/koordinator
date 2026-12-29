@@ -19,6 +19,8 @@ package scarceresourceavoidance
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,10 +38,14 @@ const (
 	Name = "ScarceResourceAvoidance"
 
 	preScoreStateKey = "PreScore" + Name
+
+	requestTypesSignerName = "koord.ScarceResourceAvoidance.requestTypes"
 )
 
 var (
-	_ fwk.ScorePlugin = &Plugin{}
+	_ fwk.PreScorePlugin = &Plugin{}
+	_ fwk.ScorePlugin    = &Plugin{}
+	_ fwk.SignPlugin     = &Plugin{}
 )
 
 type Plugin struct {
@@ -62,6 +68,43 @@ func New(_ context.Context, args runtime.Object, handle fwk.Handle) (fwk.Plugin,
 
 func (s *Plugin) Name() string {
 	return Name
+}
+
+// SignPod signs the sorted set of resource names requested by the pod with
+// positive quantity, which is the only pod input Score reads.
+func (s *Plugin) SignPod(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	if s.args == nil || len(s.args.Resources) == 0 {
+		return nil, nil
+	}
+	scoreState := computePodResourceRequest(pod)
+	names := podRequestResourceNames(scoreState.Resource)
+	if len(names) == 0 {
+		return nil, nil
+	}
+	sort.Strings(names)
+	return []fwk.SignFragment{{
+		Key:   requestTypesSignerName,
+		Value: strings.Join(names, ","),
+	}}, nil
+}
+
+func podRequestResourceNames(podRequest framework.Resource) []string {
+	var names []string
+	if podRequest.MilliCPU > 0 {
+		names = append(names, string(v1.ResourceCPU))
+	}
+	if podRequest.Memory > 0 {
+		names = append(names, string(v1.ResourceMemory))
+	}
+	if podRequest.EphemeralStorage > 0 {
+		names = append(names, string(v1.ResourceEphemeralStorage))
+	}
+	for rName, rQuant := range podRequest.ScalarResources {
+		if rQuant > 0 {
+			names = append(names, string(rName))
+		}
+	}
+	return names
 }
 
 func (s *Plugin) PreScore(ctx context.Context, cycleState fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) *fwk.Status {

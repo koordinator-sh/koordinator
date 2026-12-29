@@ -37,6 +37,7 @@ const (
 var (
 	_ fwktype.PreEnqueuePlugin  = &Plugin{}
 	_ fwktype.PreFilterPlugin   = &Plugin{}
+	_ fwktype.SignPlugin        = &Plugin{}
 	_ fwktype.EnqueueExtensions = &Plugin{}
 )
 
@@ -64,6 +65,15 @@ func New(_ context.Context, args runtime.Object, _ fwktype.Handle) (fwktype.Plug
 
 func (pl *Plugin) Name() string {
 	return Name
+}
+
+// SignPod opts out of batching for pods carrying schedule-admission gate labels
+// and contributes no fragment for ungated pods.
+func (pl *Plugin) SignPod(_ context.Context, pod *corev1.Pod) ([]fwktype.SignFragment, *fwktype.Status) {
+	if extension.HasScheduleAdmissionLabels(pod, pl.enablePrefixMatch) {
+		return nil, fwktype.NewStatus(fwktype.Unschedulable, "pod has schedule-admission gates")
+	}
+	return nil, nil
 }
 
 func (pl *Plugin) PreEnqueue(ctx context.Context, pod *corev1.Pod) *fwktype.Status {

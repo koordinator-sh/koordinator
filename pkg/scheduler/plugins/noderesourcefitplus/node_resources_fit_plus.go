@@ -19,6 +19,9 @@ package noderesourcesfitplus
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -34,10 +37,14 @@ const (
 	Name = "NodeResourcesFitPlus"
 
 	preScoreStateKey = "PreScore" + Name
+
+	requestsSignerName = "koord.NodeResourcesFitPlus.requests"
 )
 
 var (
-	_ fwk.ScorePlugin = &Plugin{}
+	_ fwk.PreScorePlugin = &Plugin{}
+	_ fwk.ScorePlugin    = &Plugin{}
+	_ fwk.SignPlugin     = &Plugin{}
 )
 
 type Plugin struct {
@@ -60,6 +67,34 @@ func New(_ context.Context, args runtime.Object, handle fwk.Handle) (fwk.Plugin,
 
 func (s *Plugin) Name() string {
 	return Name
+}
+
+// SignPod signs the effective per-resource requests that Score evaluates for
+// configured resources in s.args.Resources.
+func (s *Plugin) SignPod(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	if s.args == nil || len(s.args.Resources) == 0 {
+		return nil, nil
+	}
+	scoreState := computePodResourceRequest(pod)
+	names := make([]string, 0, len(scoreState.ResourceName))
+	for _, rName := range scoreState.ResourceName {
+		if _, ok := s.args.Resources[rName]; ok {
+			names = append(names, string(rName))
+		}
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+	sort.Strings(names)
+	parts := make([]string, len(names))
+	for i, name := range names {
+		val := calculatePodResourceRequest(pod, v1.ResourceName(name))
+		parts[i] = name + "=" + strconv.FormatInt(val, 10)
+	}
+	return []fwk.SignFragment{{
+		Key:   requestsSignerName,
+		Value: strings.Join(parts, ","),
+	}}, nil
 }
 
 type preScoreState struct {
