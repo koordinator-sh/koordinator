@@ -140,6 +140,7 @@ func TestCommonCollectors(t *testing.T) {
 		RecordBESuppressLSUsedCPU(1.0)
 		RecordBESuppressBEUsedCPU(1.0)
 		RecordNodeUsedCPU(2.0)
+		RecordNodeStealCPU(1.0)
 		RecordNodeUsedMemory(float64(1024))
 		RecordContainerScaledCFSBurstUS(testingPod.Namespace, testingPod.Name, testingContainer.ContainerID, testingContainer.Name, 1000000)
 		RecordContainerScaledCFSQuotaUS(testingPod.Namespace, testingPod.Name, testingContainer.ContainerID, testingContainer.Name, 1000000)
