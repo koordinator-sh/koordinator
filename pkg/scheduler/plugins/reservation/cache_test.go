@@ -1579,3 +1579,168 @@ func itoa(i int) string {
 	}
 	return string(digits)
 }
+
+func TestCacheMatchableSnapshotImmutabilityAndListAllNodesCapped(t *testing.T) {
+	c := newReservationCache(nil)
+	r := &schedulingv1alpha1.Reservation{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:    "uid-cow-1",
+			Name:   "res-cow-1",
+			Labels: map[string]string{"app": "v1"},
+		},
+		Spec: schedulingv1alpha1.ReservationSpec{
+			AllocateOnce: ptr.To[bool](false),
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU: resource.MustParse("4"),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Status: schedulingv1alpha1.ReservationStatus{
+			NodeName:    "node-1",
+			Phase:       schedulingv1alpha1.ReservationAvailable,
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+		},
+	}
+	c.updateReservation(r)
+
+	snap1 := c.listMatchableReservationsOnNode("node-1")
+	assert.Len(t, snap1, 1)
+	assert.Equal(t, len(snap1), cap(snap1), "snapshot slice must be capped so caller append cannot mutate backing array")
+	origRInfo := snap1[0]
+	assert.Equal(t, int64(4000), origRInfo.GetAvailable().MilliCPU)
+	assert.Equal(t, 0, origRInfo.GetAllocatedPods())
+
+	// Adding a pod publishes a new CoW ReservationInfo without mutating origRInfo.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "pod-1", Namespace: "default", Name: "pod-1"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}},
+			},
+		},
+	}
+	assert.NoError(t, c.addPod(r.UID, pod))
+	assert.Equal(t, 0, origRInfo.GetAllocatedPods())
+	assert.Equal(t, int64(4000), origRInfo.GetAvailable().MilliCPU)
+
+	snap2 := c.listMatchableReservationsOnNode("node-1")
+	assert.Len(t, snap2, 1)
+	assert.Equal(t, 1, snap2[0].GetAllocatedPods())
+	assert.Equal(t, int64(3000), snap2[0].GetAvailable().MilliCPU)
+
+	// ListAllNodes slices must be capped so append does not corrupt cached snapshots.
+	matchNodes := c.ListAllNodes(true)
+	assert.Equal(t, []string{"node-1"}, matchNodes)
+	assert.Equal(t, len(matchNodes), cap(matchNodes))
+	_ = append(matchNodes, "node-corrupt")
+	assert.Equal(t, []string{"node-1"}, c.ListAllNodes(true))
+
+	allocNodes := c.ListAllNodes(false)
+	assert.Equal(t, []string{"node-1"}, allocNodes)
+	assert.Equal(t, len(allocNodes), cap(allocNodes))
+	_ = append(allocNodes, "node-corrupt")
+	assert.Equal(t, []string{"node-1"}, c.ListAllNodes(false))
+
+	c.DeleteReservation(r)
+	assert.Empty(t, c.listMatchableReservationsOnNode("node-1"))
+	assert.Empty(t, c.ListAllNodes(true))
+	assert.Empty(t, c.ListAllNodes(false))
+}
+
+func TestCacheLockFreeSnapshotConcurrentChurn(t *testing.T) {
+	c := newReservationCache(nil)
+	const (
+		nodes  = 8
+		rsvCnt = 32
+		rounds = 60
+	)
+	nodeOf := func(i int) string { return "node-" + itoa(i%nodes) }
+	uidOf := func(i int) types.UID { return types.UID("cow-u" + itoa(i)) }
+	makeRes := func(i int, phase schedulingv1alpha1.ReservationPhase) *schedulingv1alpha1.Reservation {
+		return &schedulingv1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{UID: uidOf(i), Name: "r" + itoa(i), Labels: map[string]string{"app": "test"}},
+			Spec: schedulingv1alpha1.ReservationSpec{
+				AllocateOnce: ptr.To[bool](false),
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}}},
+						},
+					},
+				},
+			},
+			Status: schedulingv1alpha1.ReservationStatus{
+				NodeName:    nodeOf(i),
+				Phase:       phase,
+				Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+			},
+		}
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "churn-pod", Namespace: "default", Name: "churn-pod"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}},
+			},
+		},
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(5)
+	// Writer 1: add/update reservations.
+	go func() {
+		defer wg.Done()
+		for r := 0; r < rounds; r++ {
+			for i := 0; i < rsvCnt; i++ {
+				c.updateReservation(makeRes(i, schedulingv1alpha1.ReservationAvailable))
+			}
+		}
+	}()
+	// Writer 2: pod assign/update/delete churn on reservations.
+	go func() {
+		defer wg.Done()
+		for r := 0; r < rounds; r++ {
+			for i := 0; i < rsvCnt; i++ {
+				_ = c.addPod(uidOf(i), pod)
+				c.updatePod(uidOf(i), uidOf(i), pod, pod)
+				c.deletePod(uidOf(i), pod)
+			}
+		}
+	}()
+	// Writer 3: phase transitions and deletions.
+	go func() {
+		defer wg.Done()
+		for r := 0; r < rounds; r++ {
+			for i := 0; i < rsvCnt; i += 2 {
+				c.updateReservationIfExists(makeRes(i, schedulingv1alpha1.ReservationFailed))
+				c.DeleteReservation(makeRes(i, schedulingv1alpha1.ReservationFailed))
+			}
+		}
+	}()
+	// Readers 4 & 5: lock-free per-node snapshots and node lists.
+	for reader := 0; reader < 2; reader++ {
+		go func() {
+			defer wg.Done()
+			for r := 0; r < rounds*4; r++ {
+				for _, nodeName := range c.ListAllNodes(true) {
+					for _, rInfo := range c.listMatchableReservationsOnNode(nodeName) {
+						_ = rInfo.GetAvailable()
+						_, _, _ = rInfo.GetAllocatedResource()
+						_ = rInfo.GetAllocatedPods()
+					}
+				}
+				_ = c.ListAllNodes(false)
+			}
+		}()
+	}
+	wg.Wait()
+}

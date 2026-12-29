@@ -18,11 +18,16 @@ package reservation
 
 import (
 	"fmt"
+	"sync"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	fwktype "k8s.io/kube-scheduler/framework"
 
 	apiext "github.com/koordinator-sh/koordinator/apis/extension"
 	"github.com/koordinator-sh/koordinator/pkg/scheduler/apis/config"
-	corev1 "k8s.io/api/core/v1"
+	"github.com/koordinator-sh/koordinator/pkg/scheduler/frameworkext"
 )
 
 // BenchmarkPreAllocatablePodCache benchmarks the preAllocatablePodCache btree operations
@@ -525,4 +530,86 @@ func BenchmarkReservationSelectorIndexMultiBucketAnd(b *testing.B) {
 			}
 		})
 	}
+}
+
+// rlockReservationCache models the RWMutex + per-reservation Clone read path as a
+// benchmark baseline for exposing parallel read contention and allocation overhead.
+type rlockReservationCache struct {
+	lock             sync.RWMutex
+	reservationInfos map[types.UID]*frameworkext.ReservationInfo
+	matchableOnNode  map[string]map[types.UID]struct{}
+}
+
+func (c *rlockReservationCache) forEachMatchableOnNode(nodeName string, fn func(rInfo *frameworkext.ReservationInfo) (bool, *fwktype.Status)) *fwktype.Status {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	for uid := range c.matchableOnNode[nodeName] {
+		rInfo := c.reservationInfos[uid]
+		if rInfo == nil {
+			continue
+		}
+		ok, status := fn(rInfo.Clone())
+		if !status.IsSuccess() {
+			return status
+		}
+		if !ok {
+			break
+		}
+	}
+	return nil
+}
+
+// BenchmarkForEachMatchableReservationOnNode measures per-node reservation iteration
+// under serial and parallel workers, comparing lock-free CoW snapshots against RWMutex+Clone.
+func BenchmarkForEachMatchableReservationOnNode(b *testing.B) {
+	const numNodes = 1000
+	nodeNames := make([]string, numNodes)
+	c := newReservationCache(nil)
+	rlock := &rlockReservationCache{
+		reservationInfos: make(map[types.UID]*frameworkext.ReservationInfo, numNodes),
+		matchableOnNode:  make(map[string]map[types.UID]struct{}, numNodes),
+	}
+	for i := 0; i < numNodes; i++ {
+		nodeName := fmt.Sprintf("node-%d", i)
+		nodeNames[i] = nodeName
+		r := newIndexTestReservation("uid-"+itoa(i), "r-"+itoa(i), nodeName, map[string]string{"app": "bench"})
+		c.updateReservation(r)
+		rInfo := frameworkext.NewReservationInfo(r)
+		rInfo.RefreshPreCalculated()
+		rlock.reservationInfos[r.UID] = rInfo
+		rlock.matchableOnNode[nodeName] = map[types.UID]struct{}{r.UID: {}}
+	}
+
+	noop := func(rInfo *frameworkext.ReservationInfo) (bool, *fwktype.Status) {
+		return true, nil
+	}
+	bench := func(b *testing.B, fn func(nodeName string)) {
+		b.Run("Serial", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				fn(nodeNames[i%numNodes])
+			}
+		})
+		b.Run("Parallel", func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					fn(nodeNames[i%numNodes])
+					i++
+				}
+			})
+		})
+	}
+
+	b.Run("LockFreeSnapshot", func(b *testing.B) {
+		bench(b, func(nodeName string) {
+			_ = c.listMatchableReservationsOnNode(nodeName)
+		})
+	})
+	b.Run("RLockAndClone", func(b *testing.B) {
+		bench(b, func(nodeName string) {
+			_ = rlock.forEachMatchableOnNode(nodeName, noop)
+		})
+	})
 }

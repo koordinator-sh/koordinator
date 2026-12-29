@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/utils/ptr"
 
 	apiext "github.com/koordinator-sh/koordinator/apis/extension"
@@ -1170,4 +1171,271 @@ func TestTolerateUnschedulable(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestFastNodeAffinity_Equivalence(t *testing.T) {
+	nodes := []*corev1.Node{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "node-a",
+				Labels: map[string]string{"zone": "zone-0", "cpu": "16", "tier": "high"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "node-b",
+				Labels: map[string]string{"zone": "zone-1", "cpu": "8"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "",
+				Labels: map[string]string{
+					"zone": "zone-0",
+				},
+			},
+		},
+	}
+
+	pods := []struct {
+		name           string
+		pod            *corev1.Pod
+		allowLazyError bool
+	}{
+		{
+			name: "no constraints",
+			pod:  &corev1.Pod{},
+		},
+		{
+			name: "nodeSelector only",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					NodeSelector: map[string]string{"zone": "zone-0"},
+				},
+			},
+		},
+		{
+			name: "matchExpressions all operators",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Affinity: &corev1.Affinity{
+						NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{
+									{
+										MatchExpressions: []corev1.NodeSelectorRequirement{
+											{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-0"}},
+											{Key: "tier", Operator: corev1.NodeSelectorOpExists},
+											{Key: "absent", Operator: corev1.NodeSelectorOpDoesNotExist},
+											{Key: "cpu", Operator: corev1.NodeSelectorOpGt, Values: []string{"8"}},
+											{Key: "cpu", Operator: corev1.NodeSelectorOpLt, Values: []string{"32"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "matchFields metadata.name In and NotIn",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Affinity: &corev1.Affinity{
+						NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{
+									{
+										MatchFields: []corev1.NodeSelectorRequirement{
+											{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"}},
+										},
+									},
+									{
+										MatchFields: []corev1.NodeSelectorRequirement{
+											{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"node-a"}},
+											{Key: "unknown.field", Operator: corev1.NodeSelectorOpNotIn, Values: []string{"x"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "empty terms slice",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Affinity: &corev1.Affinity{
+						NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "empty term",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Affinity: &corev1.Affinity{
+						NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{{}},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:           "invalid term skipped lazily while valid sibling matches",
+			allowLazyError: true,
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Affinity: &corev1.Affinity{
+						NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{
+									{
+										MatchFields: []corev1.NodeSelectorRequirement{
+											{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a", "node-b"}},
+										},
+									},
+									{
+										MatchExpressions: []corev1.NodeSelectorRequirement{
+											{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-1"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "both nodeSelector and nodeAffinity",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					NodeSelector: map[string]string{"zone": "zone-0"},
+					Affinity: &corev1.Affinity{
+						NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{
+									{
+										MatchExpressions: []corev1.NodeSelectorRequirement{
+											{Key: "tier", Operator: corev1.NodeSelectorOpIn, Values: []string{"high"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range pods {
+		t.Run(tc.name, func(t *testing.T) {
+			fast := NewFastNodeAffinity(tc.pod)
+			ref := nodeaffinity.GetRequiredNodeAffinity(tc.pod)
+			for _, node := range nodes {
+				want, err := ref.Match(node)
+				if !tc.allowLazyError {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, want, fast.Match(node), "node=%q", node.Name)
+			}
+			if fast != nil {
+				assert.False(t, fast.Match(nil))
+			} else {
+				assert.True(t, fast.Match(nil))
+			}
+		})
+	}
+}
+
+func TestRequiredReservationAffinity_MatchOverlay(t *testing.T) {
+	t.Run("reservation labels override node labels", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					apiext.AnnotationReservationAffinity: `{"reservationSelector":{"env":"prod","zone":"z1"},"requiredDuringSchedulingIgnoredDuringExecution":{"reservationSelectorTerms":[{"matchExpressions":[{"key":"tier","operator":"In","values":["gpu"]},{"key":"env","operator":"In","values":["prod"]}],"matchFields":[{"key":"metadata.name","operator":"In","values":["res-1"]}]}]}}`,
+				},
+			},
+		}
+		aff, err := GetRequiredReservationAffinity(pod)
+		assert.NoError(t, err)
+		assert.NotNil(t, aff)
+
+		nodeLabels := map[string]string{"env": "staging", "zone": "z1", "tier": "cpu"}
+		resLabels := map[string]string{"env": "prod", "tier": "gpu"}
+		assert.True(t, aff.MatchOverlay(resLabels, nodeLabels, "res-1"))
+		// Reservation name mismatch fails MatchFields.
+		assert.False(t, aff.MatchOverlay(resLabels, nodeLabels, "res-2"))
+		// Omitting node labels causes missing node-only key "zone" to fail.
+		assert.False(t, aff.MatchOverlay(resLabels, nil, "res-1"))
+		// Nil node returns false when selector is set.
+		assert.False(t, aff.MatchAffinity(nil))
+	})
+
+	t.Run("invalid selector returns parse error", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					apiext.AnnotationReservationAffinity: `{"requiredDuringSchedulingIgnoredDuringExecution":{"reservationSelectorTerms":[{"matchFields":[{"key":"metadata.name","operator":"In","values":["a","b"]}]}]}}`,
+				},
+			},
+		}
+		_, err := GetRequiredReservationAffinity(pod)
+		assert.Error(t, err)
+	})
+}
+
+func BenchmarkFastNodeAffinityMatch(b *testing.B) {
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Affinity: &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{
+							{
+								MatchExpressions: []corev1.NodeSelectorRequirement{
+									{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-0"}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node-0",
+			Labels: map[string]string{"zone": "zone-0"},
+		},
+	}
+	b.Run("FastNodeAffinity", func(b *testing.B) {
+		aff := NewFastNodeAffinity(pod)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = aff.Match(node)
+		}
+	})
+	b.Run("K8sRequiredNodeAffinity", func(b *testing.B) {
+		aff := nodeaffinity.GetRequiredNodeAffinity(pod)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = aff.Match(node)
+		}
+	})
 }

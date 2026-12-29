@@ -24,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	fwktype "k8s.io/kube-scheduler/framework"
@@ -323,8 +322,6 @@ func TestRestoreReservation(t *testing.T) {
 			podRequests:          corev1.ResourceList{},
 			podRequestsResources: framework.NewResource(nil),
 			podResourceNames:     []corev1.ResourceName{},
-			preemptible:          map[string]corev1.ResourceList{},
-			preemptibleInRRs:     map[string]map[types.UID]corev1.ResourceList{},
 			nodeReservationStates: map[string]*nodeReservationState{
 				node.Name: {
 					nodeName:         node.Name,
@@ -345,11 +342,11 @@ func TestRestoreReservation(t *testing.T) {
 					ownerMatched:             1,
 					affinityUnmatched:        0,
 					isUnschedulableUnmatched: 0,
-					taintsUnmatchedReasons:   map[string]int{},
 				},
 			},
 		},
 	}
+	expectedStat.preemptibleUnused.Store(true)
 	assert.Equal(t, expectedStat, getStateData(cycleState))
 
 	unmatchedReservePod := pods[2].DeepCopy()
@@ -688,8 +685,6 @@ func TestRestoreReservationWithLazyReservationRestore(t *testing.T) {
 			podRequests:          corev1.ResourceList{},
 			podRequestsResources: framework.NewResource(nil),
 			podResourceNames:     []corev1.ResourceName{},
-			preemptible:          map[string]corev1.ResourceList{},
-			preemptibleInRRs:     map[string]map[types.UID]corev1.ResourceList{},
 			nodeReservationStates: map[string]*nodeReservationState{
 				node.Name: {
 					nodeName:         node.Name,
@@ -710,11 +705,11 @@ func TestRestoreReservationWithLazyReservationRestore(t *testing.T) {
 					ownerMatched:             1,
 					affinityUnmatched:        0,
 					isUnschedulableUnmatched: 0,
-					taintsUnmatchedReasons:   map[string]int{},
 				},
 			},
 		},
 	}
+	expectedStat.preemptibleUnused.Store(true)
 	assert.Equal(t, expectedStat, getStateData(cycleState))
 
 	unmatchedReservePod := pods[2].DeepCopy()
@@ -2503,4 +2498,106 @@ func TestAfterPreFilter_WithSchedulingHint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccumulateReservationAllocated(t *testing.T) {
+	t.Run("empty returns dummyResource", func(t *testing.T) {
+		rEmpty := &frameworkext.ReservationInfo{}
+		rEmpty.RefreshPreCalculated()
+		got := accumulateReservationAllocated([]*frameworkext.ReservationInfo{rEmpty})
+		assert.Same(t, dummyResource, got)
+	})
+
+	t.Run("single allocated reservation reuses pre-calculated resource", func(t *testing.T) {
+		rEmpty := &frameworkext.ReservationInfo{}
+		rEmpty.RefreshPreCalculated()
+		rSingle := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2"),
+				corev1.ResourceMemory: resource.MustParse("4Gi"),
+			},
+		}
+		rSingle.RefreshPreCalculated()
+		expected, _, _ := rSingle.GetAllocatedResource()
+		got := accumulateReservationAllocated([]*frameworkext.ReservationInfo{rEmpty, rSingle})
+		assert.Same(t, expected, got)
+	})
+
+	t.Run("multiple integer reservations sum pre-calculated resources", func(t *testing.T) {
+		r1 := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+				"nvidia.com/gpu":      resource.MustParse("1"),
+			},
+		}
+		r1.RefreshPreCalculated()
+		assert.False(t, r1.HasFractionalAllocated())
+		r2 := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1500m"),
+				corev1.ResourceMemory: resource.MustParse("2Gi"),
+				"nvidia.com/gpu":      resource.MustParse("2"),
+			},
+		}
+		r2.RefreshPreCalculated()
+		assert.False(t, r2.HasFractionalAllocated())
+
+		got := accumulateReservationAllocated([]*frameworkext.ReservationInfo{r1, r2})
+		assert.Equal(t, int64(2000), got.MilliCPU)
+		assert.Equal(t, int64(3*1024*1024*1024), got.Memory)
+		assert.Equal(t, int64(3), got.ScalarResources["nvidia.com/gpu"])
+	})
+
+	t.Run("multiple reservations aggregate quantities before rounding", func(t *testing.T) {
+		r1 := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceCPU:              resource.MustParse("400u"),
+				corev1.ResourceMemory:           resource.MustParse("400m"),
+				corev1.ResourceEphemeralStorage: resource.MustParse("400m"),
+			},
+		}
+		r1.RefreshPreCalculated()
+		assert.True(t, r1.HasFractionalAllocated())
+		r2 := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceCPU:              resource.MustParse("400u"),
+				corev1.ResourceMemory:           resource.MustParse("400m"),
+				corev1.ResourceEphemeralStorage: resource.MustParse("400m"),
+			},
+		}
+		r2.RefreshPreCalculated()
+		assert.True(t, r2.HasFractionalAllocated())
+
+		got := accumulateReservationAllocated([]*frameworkext.ReservationInfo{r1, r2})
+		// 400u + 400u = 800u -> MilliValue() rounds up to 1m, not 1m + 1m = 2m.
+		assert.Equal(t, int64(1), got.MilliCPU)
+		// 400m + 400m = 800m -> Value() rounds up to 1 byte, not 1 + 1 = 2 bytes.
+		assert.Equal(t, int64(1), got.Memory)
+		assert.Equal(t, int64(1), got.EphemeralStorage)
+	})
+
+	t.Run("mixed integer and fractional reservations aggregate accurately", func(t *testing.T) {
+		r1 := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("10"),
+			},
+		}
+		r1.RefreshPreCalculated()
+		r2 := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("400m"),
+			},
+		}
+		r2.RefreshPreCalculated()
+		r3 := &frameworkext.ReservationInfo{
+			Allocated: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("400m"),
+			},
+		}
+		r3.RefreshPreCalculated()
+
+		got := accumulateReservationAllocated([]*frameworkext.ReservationInfo{r1, r2, r3})
+		assert.Equal(t, int64(11), got.Memory)
+	})
 }

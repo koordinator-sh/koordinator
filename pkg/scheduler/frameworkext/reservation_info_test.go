@@ -1310,3 +1310,138 @@ func TestReservationInfoMatchReservationAffinity(t *testing.T) {
 		})
 	}
 }
+
+func TestReservationInfoMatchReservationAffinityWithOptions(t *testing.T) {
+	reservation := &schedulingv1alpha1.Reservation{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "res-a",
+			Labels: map[string]string{
+				"role": "override",
+			},
+		},
+		Spec: schedulingv1alpha1.ReservationSpec{
+			Template: &corev1.PodTemplateSpec{},
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a",
+			Labels: map[string]string{
+				"role": "node-default",
+				"zone": "zone-0",
+			},
+		},
+	}
+	rInfo := NewReservationInfo(reservation)
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-pod",
+			Annotations: map[string]string{
+				apiext.AnnotationReservationAffinity: `{"reservationSelector":{"role":"override","zone":"zone-0"}}`,
+			},
+		},
+	}
+	aff, err := reservationutil.GetRequiredReservationAffinity(pod)
+	assert.NoError(t, err)
+
+	// Reservation label overrides node label while inheriting node-only labels.
+	assert.True(t, rInfo.MatchReservationAffinityWithOptions(aff, node, false))
+	// With omitNodeLabels=true, node-only label "zone" is excluded.
+	assert.False(t, rInfo.MatchReservationAffinityWithOptions(aff, node, true))
+}
+
+func TestReservationInfoRefreshPreCalculatedFastPaths(t *testing.T) {
+	makeRes := func(reservedAnn string) *ReservationInfo {
+		r := &schedulingv1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "res-fast",
+				UID:  "uid-fast",
+			},
+			Spec: schedulingv1alpha1.ReservationSpec{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{
+								Resources: corev1.ResourceRequirements{
+									Requests: corev1.ResourceList{
+										corev1.ResourceCPU:    resource.MustParse("4"),
+										corev1.ResourceMemory: resource.MustParse("8Gi"),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		if reservedAnn != "" {
+			r.Annotations = map[string]string{apiext.AnnotationNodeReservation: reservedAnn}
+		}
+		return NewReservationInfo(r)
+	}
+
+	t.Run("empty allocated and reserved", func(t *testing.T) {
+		rInfo := makeRes("")
+		rInfo.RefreshPreCalculated()
+		assert.Equal(t, int64(4000), rInfo.Available.MilliCPU)
+		assert.Equal(t, int64(8*1024*1024*1024), rInfo.Available.Memory)
+		assert.Equal(t, &framework.Resource{}, rInfo.AllocatedResource)
+		assert.Equal(t, int64(0), rInfo.Non0AllocatedMilliCPU)
+		assert.Equal(t, int64(0), rInfo.Non0AllocatedMem)
+	})
+
+	t.Run("reserved only", func(t *testing.T) {
+		rInfo := makeRes(`{"resources":{"cpu":"1"}}`)
+		rInfo.RefreshPreCalculated()
+		assert.Equal(t, int64(3000), rInfo.Available.MilliCPU)
+		assert.Equal(t, int64(8*1024*1024*1024), rInfo.Available.Memory)
+		assert.Equal(t, &framework.Resource{}, rInfo.AllocatedResource)
+	})
+
+	t.Run("allocated and reserved", func(t *testing.T) {
+		rInfo := makeRes(`{"resources":{"cpu":"1"}}`)
+		rInfo.Allocated = corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("1"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		}
+		rInfo.RefreshPreCalculated()
+		assert.Equal(t, int64(2000), rInfo.Available.MilliCPU)
+		assert.Equal(t, int64(6*1024*1024*1024), rInfo.Available.Memory)
+		assert.Equal(t, int64(1000), rInfo.AllocatedResource.MilliCPU)
+		assert.Equal(t, int64(2*1024*1024*1024), rInfo.AllocatedResource.Memory)
+	})
+}
+
+func BenchmarkMatchReservationAffinity(b *testing.B) {
+	r := &schedulingv1alpha1.Reservation{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "res-0",
+			Labels: map[string]string{"test-reservation": "true", "tier": "high"},
+		},
+		Spec: schedulingv1alpha1.ReservationSpec{Template: &corev1.PodTemplateSpec{}},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node-0",
+			Labels: map[string]string{"zone": "zone-0", "host": "host-0"},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-0",
+			Annotations: map[string]string{
+				apiext.AnnotationReservationAffinity: `{"reservationSelector":{"test-reservation":"true","zone":"zone-0"}}`,
+			},
+		},
+	}
+	aff, err := reservationutil.GetRequiredReservationAffinity(pod)
+	assert.NoError(b, err)
+	rInfo := NewReservationInfo(r)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = rInfo.MatchReservationAffinityWithOptions(aff, node, false)
+	}
+}

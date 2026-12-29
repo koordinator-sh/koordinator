@@ -18,6 +18,7 @@ package reservation
 
 import (
 	"sync"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -49,6 +50,7 @@ type stateData struct {
 // before entering the binding cycle to reduce memory cost.
 type schedulingStateData struct {
 	preemptLock          sync.RWMutex
+	preemptibleUnused    atomic.Bool
 	hasAffinity          bool
 	reservationName      string
 	podRequests          corev1.ResourceList
@@ -127,27 +129,33 @@ func (s *stateData) Clone() fwktype.StateData {
 		hasReservationAllocated: s.hasReservationAllocated,
 	}
 
+	if s.preemptibleUnused.Load() {
+		ns.preemptibleUnused.Store(true)
+		return ns
+	}
+
 	s.preemptLock.RLock()
 	defer s.preemptLock.RUnlock()
 
-	preemptible := map[string]corev1.ResourceList{}
-	for nodeName, returned := range s.preemptible {
-		preemptible[nodeName] = returned.DeepCopy()
+	if s.preemptible != nil {
+		preemptible := make(map[string]corev1.ResourceList, len(s.preemptible))
+		for nodeName, returned := range s.preemptible {
+			preemptible[nodeName] = returned.DeepCopy()
+		}
+		ns.preemptible = preemptible
 	}
-	ns.preemptible = preemptible
 
-	preemptibleInRRs := map[string]map[types.UID]corev1.ResourceList{}
-	for nodeName, rrs := range s.preemptibleInRRs {
-		rrInNode := preemptibleInRRs[nodeName]
-		if rrInNode == nil {
-			rrInNode = map[types.UID]corev1.ResourceList{}
+	if s.preemptibleInRRs != nil {
+		preemptibleInRRs := make(map[string]map[types.UID]corev1.ResourceList, len(s.preemptibleInRRs))
+		for nodeName, rrs := range s.preemptibleInRRs {
+			rrInNode := make(map[types.UID]corev1.ResourceList, len(rrs))
+			for reservationUID, returned := range rrs {
+				rrInNode[reservationUID] = returned.DeepCopy()
+			}
 			preemptibleInRRs[nodeName] = rrInNode
 		}
-		for reservationUID, returned := range rrs {
-			rrInNode[reservationUID] = returned.DeepCopy()
-		}
+		ns.preemptibleInRRs = preemptibleInRRs
 	}
-	ns.preemptibleInRRs = preemptibleInRRs
 
 	return ns
 }

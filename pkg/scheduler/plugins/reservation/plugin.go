@@ -267,10 +267,17 @@ func (pl *Plugin) AddPod(ctx context.Context, cycleState fwktype.CycleState, pod
 
 	state.preemptLock.Lock()
 	defer state.preemptLock.Unlock()
+	state.preemptibleUnused.Store(false)
 	if rInfo == nil {
+		if state.preemptible == nil {
+			state.preemptible = map[string]corev1.ResourceList{}
+		}
 		preemptible := state.preemptible[node.Name]
 		state.preemptible[node.Name] = quotav1.Subtract(preemptible, podRequests)
 	} else {
+		if state.preemptibleInRRs == nil {
+			state.preemptibleInRRs = map[string]map[types.UID]corev1.ResourceList{}
+		}
 		preemptibleInRRs := state.preemptibleInRRs[node.Name]
 		if preemptibleInRRs == nil {
 			preemptibleInRRs = map[types.UID]corev1.ResourceList{}
@@ -299,10 +306,17 @@ func (pl *Plugin) RemovePod(ctx context.Context, cycleState fwktype.CycleState, 
 
 	state.preemptLock.Lock()
 	defer state.preemptLock.Unlock()
+	state.preemptibleUnused.Store(false)
 	if rInfo == nil {
+		if state.preemptible == nil {
+			state.preemptible = map[string]corev1.ResourceList{}
+		}
 		preemptible := state.preemptible[node.Name]
 		state.preemptible[node.Name] = quotav1.Add(preemptible, podRequests)
 	} else {
+		if state.preemptibleInRRs == nil {
+			state.preemptibleInRRs = map[string]map[types.UID]corev1.ResourceList{}
+		}
 		preemptibleInRRs := state.preemptibleInRRs[node.Name]
 		if preemptibleInRRs == nil {
 			preemptibleInRRs = map[types.UID]corev1.ResourceList{}
@@ -381,6 +395,9 @@ func (pl *Plugin) Filter(ctx context.Context, cycleState fwktype.CycleState, pod
 
 	matchedReservations := nodeRState.matchedOrIgnored
 	if len(matchedReservations) == 0 {
+		if state.preemptibleUnused.Load() {
+			return nil
+		}
 		status := func() *fwktype.Status {
 			state.preemptLock.RLock()
 			defer state.preemptLock.RUnlock()
@@ -408,6 +425,28 @@ func (pl *Plugin) Filter(ctx context.Context, cycleState fwktype.CycleState, pod
 	return pl.filterWithReservations(ctx, cycleState, pod, nodeInfo, matchedReservations, state.hasAffinity)
 }
 
+func hasResourceIntersection(a, b []corev1.ResourceName) bool {
+	for _, ra := range a {
+		for _, rb := range b {
+			if ra == rb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildNodeFailureReasons(resources []string) []string {
+	if len(resources) == 0 {
+		return nil
+	}
+	reasons := make([]string, 0, len(resources))
+	for _, r := range resources {
+		reasons = append(reasons, "Insufficient "+r+" by node")
+	}
+	return reasons
+}
+
 func (pl *Plugin) filterWithReservations(ctx context.Context, cycleState fwktype.CycleState, pod *corev1.Pod, nodeInfo fwktype.NodeInfo, matchedReservations []*frameworkext.ReservationInfo, requiredFromReservation bool) *fwktype.Status {
 	extender, ok := pl.handle.(frameworkext.FrameworkExtender)
 	if !ok {
@@ -431,16 +470,20 @@ func (pl *Plugin) filterWithReservations(ctx context.Context, cycleState fwktype
 
 	// Making resource list and framework.Resource is heavy, skip it when there is no preemptible resources.
 	preemptible := dummyResource
-	state.preemptLock.RLock()
-	if state.preemptible[node.Name] != nil {
-		preemptible = framework.NewResource(state.preemptible[node.Name])
+	var hasNodePreemptibleInRRs bool
+	if !state.preemptibleUnused.Load() {
+		state.preemptLock.RLock()
+		if nodePreemptible := state.preemptible[node.Name]; nodePreemptible != nil {
+			preemptible = framework.NewResource(nodePreemptible)
+		}
+		hasNodePreemptibleInRRs = state.preemptibleInRRs[node.Name] != nil
+		state.preemptLock.RUnlock()
 	}
-	state.preemptLock.RUnlock()
 
 	// Contextualization: If a pod only have one reservation matched, the fitsNode should be equivalent to
 	// the NodeResourceFit's Filter, so we can skip the fitsNode to reduce overhead.
 	isFitsNodeSkipped := pl.enableSkipReservationFitsNode && len(matchedReservations) <= 1
-	allInsufficientResourcesByNode := sets.NewString()
+	var allInsufficientResourcesByNode sets.String
 	var allInsufficientResourceReasonsByReservation []string
 	// Whether every candidate reservation is rejected as unresolvable by the reservation filter plugins, which
 	// preemption can not help.
@@ -450,8 +493,7 @@ func (pl *Plugin) filterWithReservations(ctx context.Context, cycleState fwktype
 			// NOTE: The reservation may not consider the irrelevant pods that have no matched resource names since it makes
 			// no sense in most cases but introduces a performance overhead. However, we allow pods to allocate reserved
 			// resources to accomplish their reservation affinities.
-			resourceNames := quotav1.Intersection(rInfo.ResourceNames, state.podResourceNames)
-			if len(resourceNames) == 0 {
+			if !hasResourceIntersection(rInfo.ResourceNames, state.podResourceNames) {
 				continue
 			}
 		}
@@ -464,21 +506,31 @@ func (pl *Plugin) filterWithReservations(ctx context.Context, cycleState fwktype
 
 		// Making resource list and framework.Resource is heavy, skip it when there is no preemptible resources.
 		preemptibleWithRR := preemptible
-		preemptibleInRR := corev1.ResourceList{}
-		state.preemptLock.RLock()
-		if state.preemptibleInRRs[node.Name] != nil {
-			preemptibleInRR = state.preemptibleInRRs[node.Name][rInfo.UID()]
-			preemptibleResource := framework.NewResource(state.preemptible[node.Name])
-			preemptibleResource.Add(preemptibleInRR)
-			preemptibleWithRR = preemptibleResource
+		var preemptibleInRR corev1.ResourceList
+		if hasNodePreemptibleInRRs {
+			state.preemptLock.RLock()
+			if rrs := state.preemptibleInRRs[node.Name]; rrs != nil {
+				preemptibleInRR = rrs[rInfo.UID()]
+				preemptibleResource := framework.NewResource(state.preemptible[node.Name])
+				preemptibleResource.Add(preemptibleInRR)
+				preemptibleWithRR = preemptibleResource
+			}
+			state.preemptLock.RUnlock()
 		}
-		state.preemptLock.RUnlock()
 
 		insufficientResourcesByNode, insufficientResourceReasonsByReservation := fitsNodeAndReservation(state.podRequestsResources, nodeRState.podRequested,
 			nodeRState.rAllocated, preemptibleWithRR, rInfo.GetAvailable(), state.podRequests, preemptibleInRR, pod, rInfo, nodeInfo, len(nodeRState.matchedOrIgnored),
 			requireDetailReasons, isFitsNodeSkipped, pl.ignoredResources, pl.ignoredResourceGroups)
-		allInsufficientResourcesByNode.Insert(insufficientResourcesByNode...)
-		allInsufficientResourceReasonsByReservation = append(allInsufficientResourceReasonsByReservation, insufficientResourceReasonsByReservation...)
+		if len(insufficientResourcesByNode) > 0 {
+			if allInsufficientResourcesByNode == nil {
+				allInsufficientResourcesByNode = sets.NewString(insufficientResourcesByNode...)
+			} else {
+				allInsufficientResourcesByNode.Insert(insufficientResourcesByNode...)
+			}
+		}
+		if len(insufficientResourceReasonsByReservation) > 0 {
+			allInsufficientResourceReasonsByReservation = append(allInsufficientResourceReasonsByReservation, insufficientResourceReasonsByReservation...)
+		}
 
 		// Before nominating a reservation in PreScore or Reserve, check the reservation by multiple plugins to make
 		// the Filter phase give a more accurate result. It is extensible to support more policies.
@@ -497,19 +549,13 @@ func (pl *Plugin) filterWithReservations(ctx context.Context, cycleState fwktype
 		}
 	}
 
-	buildNodeFailureReasons := func(resources []string) []string {
-		reasons := make([]string, 0, len(resources))
-		for _, r := range resources {
-			reasons = append(reasons, fmt.Sprintf("Insufficient %s by node", r))
-		}
-		return reasons
-	}
-
 	if requiredFromReservation {
 		// The Pod requirement must be allocated from Reservation, but currently no Reservation meets the requirement.
 		// We will keep all failure reasons.
 		failureReasons := make([]string, 0, len(allInsufficientResourcesByNode)+len(allInsufficientResourceReasonsByReservation)+1)
-		failureReasons = append(failureReasons, buildNodeFailureReasons(allInsufficientResourcesByNode.List())...)
+		if len(allInsufficientResourcesByNode) > 0 {
+			failureReasons = append(failureReasons, buildNodeFailureReasons(allInsufficientResourcesByNode.List())...)
+		}
 		failureReasons = append(failureReasons, allInsufficientResourceReasonsByReservation...)
 
 		if len(failureReasons) == 0 {
@@ -563,9 +609,14 @@ func (pl *Plugin) filterWithPreAllocatablePod(ctx context.Context, cycleState fw
 		nodeRState = &nodeReservationState{}
 	}
 
-	state.preemptLock.RLock()
-	preemptible := framework.NewResource(state.preemptible[node.Name])
-	state.preemptLock.RUnlock()
+	preemptible := dummyResource
+	if !state.preemptibleUnused.Load() {
+		state.preemptLock.RLock()
+		if state.preemptible[node.Name] != nil {
+			preemptible = framework.NewResource(state.preemptible[node.Name])
+		}
+		state.preemptLock.RUnlock()
+	}
 
 	// Check node-unallocated resources only once
 	var checkNodeUnallocatedDone bool
@@ -713,9 +764,14 @@ func (pl *Plugin) filterWithMultiplePreAllocatablePods(ctx context.Context, cycl
 		nodeRState = &nodeReservationState{}
 	}
 
-	state.preemptLock.RLock()
-	preemptible := framework.NewResource(state.preemptible[node.Name])
-	state.preemptLock.RUnlock()
+	preemptible := dummyResource
+	if !state.preemptibleUnused.Load() {
+		state.preemptLock.RLock()
+		if state.preemptible[node.Name] != nil {
+			preemptible = framework.NewResource(state.preemptible[node.Name])
+		}
+		state.preemptLock.RUnlock()
+	}
 
 	// Check node-unallocated resources only once
 	var checkNodeUnallocatedDone bool
