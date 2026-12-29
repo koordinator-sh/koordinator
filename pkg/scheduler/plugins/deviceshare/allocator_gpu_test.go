@@ -53,6 +53,41 @@ var (
 	fakeH100DeviceCR = fakeH800DeviceCR.DeepCopy()
 )
 
+func TestAllocateByPartitionScorePriority(t *testing.T) {
+	indexer := GetGPUPartitionIndexer(apiext.GPUPartitionTable{
+		1: {
+			{Minors: []int{0}, AllocationScore: 1},
+			{Minors: []int{1}, AllocationScore: 10},
+		},
+	})
+	for _, tt := range []struct {
+		name       string
+		restricted bool
+		used       []int
+		want       []*apiext.DeviceAllocation
+	}{
+		{name: "best effort prefers highest score", want: []*apiext.DeviceAllocation{{Minor: 1}}},
+		{name: "best effort falls back when highest score is busy", used: []int{1}, want: []*apiext.DeviceAllocation{{Minor: 0}}},
+		{name: "restricted uses highest score when lower score is busy", restricted: true, used: []int{0}, want: []*apiext.DeviceAllocation{{Minor: 1}}},
+		{name: "restricted rejects lower score when highest score is busy", restricted: true, used: []int{1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requirements := &GPURequirements{numberOfGPUs: 1, restrictedGPUPartition: tt.restricted}
+			ctx := &AllocateContext{
+				deviceTotal:          deviceResources{0: {}, 1: {}},
+				deviceUsedMinorsHash: hashMinors(tt.used),
+			}
+			got, status := allocateByPartition(true, requirements, indexer, ctx)
+			assert.Equal(t, tt.want, got)
+			if tt.want == nil {
+				assert.Equal(t, ErrInsufficientPartitionedDevice, status.Message())
+			} else {
+				assert.True(t, status.IsSuccess(), "unexpected status: %v", status)
+			}
+		})
+	}
+}
+
 func TestAllocateByPartition(t *testing.T) {
 	tests := []struct {
 		name               string
