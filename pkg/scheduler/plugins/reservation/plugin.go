@@ -281,35 +281,37 @@ func (pl *Plugin) SignPod(_ context.Context, pod *corev1.Pod) ([]fwktype.SignFra
 			Value: true,
 		})
 	}
-	// Owner-matching inputs are always present (at least the pod namespace
-	// shapes the matcher decision), so the fragment is unconditional.
+	// Narrow ObjectReference fields to those actually referenced by live
+	// reservations' spec.owners[*].Object. Fall back to signing all fields
+	// when no reservationCache is attached.
+	objRefMask := ownerObjectRefFieldAll
+	if pl.reservationCache != nil {
+		objRefMask = pl.reservationCache.getActiveOwnerObjectRefMask()
+	}
 	fragments = append(fragments, fwktype.SignFragment{
 		Key:   ownerInputsSignerName,
-		Value: canonicalOwnerInputs(pod),
+		Value: canonicalOwnerInputs(pod, objRefMask),
 	})
 	return fragments, nil
 }
 
-// canonicalOwnerInputs serializes every pod attribute the reservation owner
-// matchers consult, so two pods that would match different reservations cannot
-// share a signature: MatchLabels reads pod.Labels, MatchObjectRef reads pod.UID,
-// Name, Namespace and APIVersion, and MatchReservationControllerReference reads
-// pod.Namespace plus every OwnerReference field.
-//
-// Signing UID and Name makes the fragment unique per pod, which stops batching
-// across pods whenever this plugin is in the profile. Matching resolves by
-// ObjectReference UID, so two pods with different UIDs can select different
-// reservations, and correctness has to win over batching here.
-func canonicalOwnerInputs(pod *corev1.Pod) string {
+// canonicalOwnerInputs serializes the pod attributes the reservation owner
+// matchers consult: MatchLabels reads pod.Labels, MatchReservationControllerReference
+// reads pod.Namespace plus every OwnerReference field, and MatchObjectRef reads
+// pod.UID, Name, Namespace, and APIVersion. The ObjectReference fields are
+// gated by objRefMask (maintained lock-free by reservationCache) so pods of the
+// same workload share a signature whenever no live reservation matches by pod
+// Name or UID.
+func canonicalOwnerInputs(pod *corev1.Pod, objRefMask uint32) string {
 	parts := make([]string, 0, 6+len(pod.Labels)+len(pod.OwnerReferences))
 	parts = append(parts, "ns="+pod.Namespace)
-	if pod.Name != "" {
+	if objRefMask&ownerObjectRefFieldName != 0 && pod.Name != "" {
 		parts = append(parts, "name="+pod.Name)
 	}
-	if pod.UID != "" {
+	if objRefMask&ownerObjectRefFieldUID != 0 && pod.UID != "" {
 		parts = append(parts, "uid="+string(pod.UID))
 	}
-	if pod.APIVersion != "" {
+	if objRefMask&ownerObjectRefFieldAPIVersion != 0 && pod.APIVersion != "" {
 		parts = append(parts, "apiVersion="+pod.APIVersion)
 	}
 	if len(pod.Labels) > 0 {

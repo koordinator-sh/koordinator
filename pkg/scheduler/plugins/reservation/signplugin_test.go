@@ -28,6 +28,7 @@ import (
 	fwktype "k8s.io/kube-scheduler/framework"
 
 	apiext "github.com/koordinator-sh/koordinator/apis/extension"
+	schedulingv1alpha1 "github.com/koordinator-sh/koordinator/apis/scheduling/v1alpha1"
 	reservationutil "github.com/koordinator-sh/koordinator/pkg/util/reservation"
 )
 
@@ -217,10 +218,7 @@ func TestPlugin_SignPod(t *testing.T) {
 		assert.NotEqual(t, fa, fb)
 	})
 
-	t.Run("two pods with different identity always yield different signatures", func(t *testing.T) {
-		// MatchObjectRef can match by pod UID/Name/Namespace, so two distinct
-		// pods must not share a signature even when their labels and owners
-		// are identical. KEP-5598 prefers correctness over batching here.
+	t.Run("two pods with different identity share signature when no reservation matches by Object Name/UID", func(t *testing.T) {
 		mk := func(name string) *corev1.Pod {
 			return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 				Name: name, UID: types.UID(name), Namespace: "default",
@@ -232,7 +230,14 @@ func TestPlugin_SignPod(t *testing.T) {
 		}
 		fa, _ := pl.SignPod(context.TODO(), mk("a"))
 		fb, _ := pl.SignPod(context.TODO(), mk("b"))
-		assert.NotEqual(t, fa, fb)
+		assert.Equal(t, fa, fb)
+
+		// Without a reservationCache attached, SignPod falls back conservatively
+		// to signing Name and UID so pods with different identities stay distinct.
+		noCachePl := &Plugin{}
+		fc, _ := noCachePl.SignPod(context.TODO(), mk("a"))
+		fd, _ := noCachePl.SignPod(context.TODO(), mk("b"))
+		assert.NotEqual(t, fc, fd)
 	})
 
 	t.Run("different namespace produces a different signature", func(t *testing.T) {
@@ -298,5 +303,109 @@ func TestPlugin_SignPod(t *testing.T) {
 		assert.NotEqual(t, fa, fnil)
 		assert.NotEqual(t, fb, fnil)
 	})
+}
 
+func TestPlugin_SignPod_NarrowedOwnerInputs(t *testing.T) {
+	cache := newReservationCache(nil)
+	pl := &Plugin{reservationCache: cache}
+
+	mkPod := func(name string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name, UID: types.UID(name), Namespace: "default",
+			Labels: map[string]string{"app": "web"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "rs-uid",
+			}},
+		}}
+	}
+
+	t.Run("no live reservations: homogeneous pods share the same signature", func(t *testing.T) {
+		fa, sa := pl.SignPod(context.TODO(), mkPod("web-1"))
+		fb, sb := pl.SignPod(context.TODO(), mkPod("web-2"))
+		assert.True(t, sa == nil || sa.IsSuccess())
+		assert.True(t, sb == nil || sb.IsSuccess())
+		assert.Equal(t, fa, fb)
+	})
+
+	t.Run("label/controller-only reservation keeps name and uid omitted", func(t *testing.T) {
+		r := &schedulingv1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{Name: "r-label", UID: "r-label-uid"},
+			Spec: schedulingv1alpha1.ReservationSpec{
+				Owners: []schedulingv1alpha1.ReservationOwner{{
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+				}},
+			},
+		}
+		cache.updateReservation(r)
+		defer cache.DeleteReservation(r)
+
+		fa, _ := pl.SignPod(context.TODO(), mkPod("web-1"))
+		fb, _ := pl.SignPod(context.TODO(), mkPod("web-2"))
+		assert.Equal(t, fa, fb)
+	})
+
+	t.Run("active Object.Name reservation distinguishes pods by name and restores sharing on delete", func(t *testing.T) {
+		r1 := &schedulingv1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{Name: "r-name-1", UID: "r-name-1-uid"},
+			Spec: schedulingv1alpha1.ReservationSpec{
+				Owners: []schedulingv1alpha1.ReservationOwner{{
+					Object: &corev1.ObjectReference{Name: "web-1"},
+				}},
+			},
+		}
+		r2 := &schedulingv1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{Name: "r-name-2", UID: "r-name-2-uid"},
+			Spec: schedulingv1alpha1.ReservationSpec{
+				Owners: []schedulingv1alpha1.ReservationOwner{{
+					Object: &corev1.ObjectReference{Name: "web-2"},
+				}},
+			},
+		}
+		cache.updateReservation(r1)
+		cache.updateReservation(r2)
+
+		fa, _ := pl.SignPod(context.TODO(), mkPod("web-1"))
+		fb, _ := pl.SignPod(context.TODO(), mkPod("web-2"))
+		assert.NotEqual(t, fa, fb)
+
+		// Deleting only r1 must keep Name active because r2 still references Object.Name.
+		cache.DeleteReservation(r1)
+		fa, _ = pl.SignPod(context.TODO(), mkPod("web-1"))
+		fb, _ = pl.SignPod(context.TODO(), mkPod("web-2"))
+		assert.NotEqual(t, fa, fb)
+
+		// Deleting r2 clears the bit and restores signature sharing.
+		cache.DeleteReservation(r2)
+		fa, _ = pl.SignPod(context.TODO(), mkPod("web-1"))
+		fb, _ = pl.SignPod(context.TODO(), mkPod("web-2"))
+		assert.Equal(t, fa, fb)
+	})
+
+	t.Run("active Object.UID reservation distinguishes pods by UID and clears on update", func(t *testing.T) {
+		r := &schedulingv1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{Name: "r-uid", UID: "r-uid-1"},
+			Spec: schedulingv1alpha1.ReservationSpec{
+				Owners: []schedulingv1alpha1.ReservationOwner{{
+					Object: &corev1.ObjectReference{UID: "web-1"},
+				}},
+			},
+		}
+		cache.updateReservation(r)
+		defer cache.DeleteReservation(r)
+
+		fa, _ := pl.SignPod(context.TODO(), mkPod("web-1"))
+		fb, _ := pl.SignPod(context.TODO(), mkPod("web-2"))
+		assert.NotEqual(t, fa, fb)
+
+		// Update the reservation to drop Object.UID.
+		rUpdated := r.DeepCopy()
+		rUpdated.Spec.Owners = []schedulingv1alpha1.ReservationOwner{{
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		}}
+		cache.updateReservationIfExists(rUpdated)
+
+		fa, _ = pl.SignPod(context.TODO(), mkPod("web-1"))
+		fb, _ = pl.SignPod(context.TODO(), mkPod("web-2"))
+		assert.Equal(t, fa, fb)
+	})
 }

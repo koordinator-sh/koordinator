@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/btree"
 	corev1 "k8s.io/api/core/v1"
@@ -67,6 +68,14 @@ func newPreAllocatablePodCache() *preAllocatablePodCache {
 		index: make(map[types.UID]*preAllocatablePodItem),
 	}
 }
+
+const (
+	ownerObjectRefFieldUID uint32 = 1 << iota
+	ownerObjectRefFieldName
+	ownerObjectRefFieldNamespace
+	ownerObjectRefFieldAPIVersion
+	ownerObjectRefFieldAll = ownerObjectRefFieldUID | ownerObjectRefFieldName | ownerObjectRefFieldNamespace | ownerObjectRefFieldAPIVersion
+)
 
 type reservationCache struct {
 	reservationLister  schedulinglister.ReservationLister
@@ -132,6 +141,13 @@ type reservationCache struct {
 	nodesByPrefix   map[string]map[string]sets.Set[types.UID]            // prefix -> node -> set[uid]
 	nodesByExactKV  map[string]map[string]map[string]sets.Set[types.UID] // exact key -> value -> node -> set[uid]
 	indexEntryByUID map[types.UID]*reservationIndexEntry
+
+	// Active ObjectReference fields referenced by live reservations' spec.owners[*].Object.
+	// ownerObjectRefMasks and ownerObjectRefCounts are guarded by lock; activeOwnerObjectRefMask
+	// is published atomically for lock-free reads from SignPod.
+	ownerObjectRefMasks      map[types.UID]uint32
+	ownerObjectRefCounts     [4]int
+	activeOwnerObjectRefMask atomic.Uint32
 }
 
 // reservationIndexEntry remembers what a single reservation contributed to the
@@ -156,6 +172,7 @@ func newReservationCache(reservationLister schedulinglister.ReservationLister) *
 		matchableOnNode:          map[string]map[types.UID]struct{}{},
 		allocatedOnNode:          map[string]map[types.UID]struct{}{},
 		preAllocatablePodsOnNode: map[string]*preAllocatablePodCache{},
+		ownerObjectRefMasks:      map[types.UID]uint32{},
 	}
 	cache.preAllocatableLabelKey = apiext.LabelPodPreAllocatable
 	cache.preAllocatablePriorityAnnotationKey = apiext.AnnotationPodPreAllocatablePriority
@@ -790,6 +807,71 @@ func (cache *reservationCache) forgetReservation(r *schedulingv1alpha1.Reservati
 	cache.DeleteReservation(r)
 }
 
+func reservationOwnerObjectRefMask(owners []schedulingv1alpha1.ReservationOwner) uint32 {
+	var mask uint32
+	for i := range owners {
+		ref := owners[i].Object
+		if ref == nil {
+			continue
+		}
+		if len(ref.UID) > 0 {
+			mask |= ownerObjectRefFieldUID
+		}
+		if len(ref.Name) > 0 {
+			mask |= ownerObjectRefFieldName
+		}
+		if len(ref.Namespace) > 0 {
+			mask |= ownerObjectRefFieldNamespace
+		}
+		if len(ref.APIVersion) > 0 {
+			mask |= ownerObjectRefFieldAPIVersion
+		}
+	}
+	return mask
+}
+
+// updateOwnerObjectRefMaskLocked updates the active ObjectReference field mask for a reservation UID.
+// Caller must hold cache.lock.
+func (cache *reservationCache) updateOwnerObjectRefMaskLocked(uid types.UID, newMask uint32) {
+	if cache.ownerObjectRefMasks == nil {
+		if newMask == 0 {
+			return
+		}
+		cache.ownerObjectRefMasks = map[types.UID]uint32{}
+	}
+	oldMask := cache.ownerObjectRefMasks[uid]
+	if oldMask == newMask {
+		return
+	}
+	removed := oldMask &^ newMask
+	added := newMask &^ oldMask
+	for bit := uint(0); bit < 4; bit++ {
+		flag := uint32(1) << bit
+		if removed&flag != 0 {
+			cache.ownerObjectRefCounts[bit]--
+		}
+		if added&flag != 0 {
+			cache.ownerObjectRefCounts[bit]++
+		}
+	}
+	if newMask == 0 {
+		delete(cache.ownerObjectRefMasks, uid)
+	} else {
+		cache.ownerObjectRefMasks[uid] = newMask
+	}
+	var active uint32
+	for bit := uint(0); bit < 4; bit++ {
+		if cache.ownerObjectRefCounts[bit] > 0 {
+			active |= uint32(1) << bit
+		}
+	}
+	cache.activeOwnerObjectRefMask.Store(active)
+}
+
+func (cache *reservationCache) getActiveOwnerObjectRefMask() uint32 {
+	return cache.activeOwnerObjectRefMask.Load()
+}
+
 func (cache *reservationCache) updateReservation(newR *schedulingv1alpha1.Reservation) {
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
@@ -800,6 +882,7 @@ func (cache *reservationCache) updateReservation(newR *schedulingv1alpha1.Reserv
 	} else {
 		rInfo.UpdateReservation(newR)
 	}
+	cache.updateOwnerObjectRefMaskLocked(newR.UID, reservationOwnerObjectRefMask(rInfo.GetPodOwners()))
 	// refresh the white-list label index. Labels may have changed across updates,
 	// so always remove the previous indexing before re-adding. The outer guard
 	// keeps the disabled-index path free of two function calls on every reservation
@@ -851,6 +934,7 @@ func (cache *reservationCache) updateReservationIfExists(newR *schedulingv1alpha
 		return
 	}
 	rInfo.UpdateReservation(newR)
+	cache.updateOwnerObjectRefMaskLocked(newR.UID, reservationOwnerObjectRefMask(rInfo.GetPodOwners()))
 	// labels may change across updates; refresh the inverted index in place.
 	// Guarded so the disabled-index path stays call-free on the hot event path.
 	if cache.indexEnabled {
@@ -896,6 +980,7 @@ func (cache *reservationCache) DeleteReservation(r *schedulingv1alpha1.Reservati
 	uid := r.UID
 	rInfo := cache.reservationInfos[uid]
 	delete(cache.reservationInfos, uid)
+	cache.updateOwnerObjectRefMaskLocked(uid, 0)
 	if cache.indexEnabled {
 		cache.removeFromIndex(uid)
 	}
@@ -927,6 +1012,7 @@ func (cache *reservationCache) updateReservationOperatingPod(newPod *corev1.Pod,
 	} else {
 		rInfo.UpdatePod(newPod)
 	}
+	cache.updateOwnerObjectRefMaskLocked(newPod.UID, reservationOwnerObjectRefMask(rInfo.GetPodOwners()))
 	if currentOwner != nil {
 		rInfo.AddAssignedPod(&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -981,6 +1067,7 @@ func (cache *reservationCache) deleteReservationOperatingPod(pod *corev1.Pod) {
 	defer cache.lock.Unlock()
 	uid := pod.UID
 	delete(cache.reservationInfos, uid)
+	cache.updateOwnerObjectRefMaskLocked(uid, 0)
 	if cache.indexEnabled {
 		cache.removeFromIndex(uid)
 	}

@@ -203,47 +203,58 @@ func koordinatorFactory(t *testing.T, factory frameworkruntime.PluginFactory) fr
 	return frameworkext.PluginFactoryProxy(extenderFactory, factory)
 }
 
-// TestProfileSignature_UnsupportedPluginDisablesTheProfile uses a real
-// Koordinator plugin that has no SignPlugin. This is the boundary the PR scope
-// section describes, and it is what makes comparing two signatures for equality
-// unsafe on its own: with the profile disabled both are nil.
-func TestProfileSignature_UnsupportedPluginDisablesTheProfile(t *testing.T) {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+// TestProfileSignature_SchedulingHintOptsOutHintedPods verifies that enabling
+// SchedulingHint keeps signatures active for ordinary pods while opting out
+// pods carrying a scheduling-hint annotation.
+func TestProfileSignature_SchedulingHintOptsOutHintedPods(t *testing.T) {
+	plain := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: "p", Namespace: "default", UID: "p",
 	}, Spec: corev1.PodSpec{SchedulerName: "koord-scheduler"}}
+	hinted := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "h", Namespace: "default", UID: "h",
+		Annotations: map[string]string{apiext.AnnotationSchedulingHint: `{"nodeNames":["node-1"]}`},
+	}, Spec: corev1.PodSpec{SchedulerName: "koord-scheduler"}}
 
-	signed := newRealPluginFramework(t, registerWithArgs(
-		deviceshare.Name, koordinatorFactory(t, deviceshare.New), deviceShareArgs(), "PreFilter", "Filter"))
-	require.NotEmpty(t, signed.SignPod(context.TODO(), pod, false))
-
-	withUnsupported := newRealPluginFramework(t,
+	fh := newRealPluginFramework(t,
 		registerWithArgs(deviceshare.Name, koordinatorFactory(t, deviceshare.New), deviceShareArgs(), "PreFilter", "Filter"),
-		schedulertesting.RegisterPluginAsExtensions(schedulinghint.Name, koordinatorFactory(t, schedulinghint.New), "PreFilter"),
+		registerWithArgs(schedulinghint.Name, koordinatorFactory(t, schedulinghint.New), schedulingHintArgs(), "PreFilter"),
 	)
-	assert.Empty(t, withUnsupported.SignPod(context.TODO(), pod, false),
-		"SchedulingHint has no SignPlugin, so configuring it turns signatures off for the whole profile")
+	require.NotEmpty(t, fh.SignPod(context.TODO(), plain, false),
+		"SchedulingHint keeps signatures enabled for pods without a scheduling hint")
+	assert.Empty(t, fh.SignPod(context.TODO(), hinted, false),
+		"SchedulingHint opts out pods carrying a scheduling-hint annotation")
 }
 
-// TestProfileSignature_ReservationSignsPodIdentity records a deliberate
-// trade-off rather than a defect. The Reservation signer includes pod UID and
-// name because owner matching reads them, so ordinary pods do not share a
-// signature in a profile that enables it. Any test that wants to prove another
-// plugin's fragment reached the signature has to leave Reservation out.
-func TestProfileSignature_ReservationSignsPodIdentity(t *testing.T) {
+func schedulingHintArgs() *schedulerconfig.SchedulingHintArgs {
+	v1Args := &v1schedulerconfig.SchedulingHintArgs{}
+	v1schedulerconfig.SetDefaults_SchedulingHintArgs(v1Args)
+	args := &schedulerconfig.SchedulingHintArgs{}
+	_ = v1schedulerconfig.Convert_v1_SchedulingHintArgs_To_config_SchedulingHintArgs(v1Args, args, nil)
+	return args
+}
+
+// TestProfileSignature_ReservationNarrowedOwnerInputs verifies that when no
+// live reservation references Object.Name or Object.UID, homogeneous pods of
+// the same workload share a profile signature even with Reservation enabled.
+func TestProfileSignature_ReservationNarrowedOwnerInputs(t *testing.T) {
 	fh := newRealPluginFramework(t, registerWithArgs(
 		reservation.Name, koordinatorFactory(t, reservation.New), reservationArgs(), "PreFilter", "Filter"))
 
 	mkPod := func(name string) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: "default", UID: types.UID(name),
+			Labels: map[string]string{"app": "nginx"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "nginx-rs", UID: "rs-uid",
+			}},
 		}, Spec: corev1.PodSpec{SchedulerName: "koord-scheduler"}}
 	}
 	ctx := context.TODO()
-	a := fh.SignPod(ctx, mkPod("a"), false)
-	b := fh.SignPod(ctx, mkPod("b"), false)
+	a := fh.SignPod(ctx, mkPod("nginx-1"), false)
+	b := fh.SignPod(ctx, mkPod("nginx-2"), false)
 	require.NotEmpty(t, a)
 	require.NotEmpty(t, b)
-	assert.NotEqual(t, a, b, "the owner-matching inputs include pod UID and name")
+	assert.Equal(t, a, b, "homogeneous pods must share a signature when no reservation matches by Name/UID")
 }
 
 func reservationArgs() *schedulerconfig.ReservationArgs {
@@ -394,40 +405,35 @@ func elasticQuotaArgs() *schedulerconfig.ElasticQuotaArgs {
 	return args
 }
 
-// TestProfileSignature_ShippedProfileDisablesSignatures mirrors the preFilter
-// list in config/manager/scheduler-config.yaml, where SchedulingHint is the
-// first entry. It has no SignPlugin, so computeBatchablePlugins turns
-// signatures off and every SignPod in the profile is inert. Dropping it from
-// the same profile brings them back.
-//
-// SchedulingHint cannot be signed rather than merely has not been: its
-// PreFilter narrows nodes from hinter.GetSchedulingHintState, a CycleState
-// value written by pkg/scheduler/batch, and SignPod only sees the pod. The
-// framework refusing to batch here is correct, so this test records the state
-// of the shipped configuration and not a defect to be patched away.
-func TestProfileSignature_ShippedProfileDisablesSignatures(t *testing.T) {
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: "p"},
-		Spec:       corev1.PodSpec{SchedulerName: "koord-scheduler"},
-	}
-	signers := func() []schedulertesting.RegisterPluginFunc {
-		return []schedulertesting.RegisterPluginFunc{
-			registerWithArgs(reservation.Name, koordinatorFactory(t, reservation.New), reservationArgs(), "PreFilter"),
-			registerWithArgs(nodenumaresource.Name, nodeNUMAFactory(t), nodeNUMAArgs(), "PreFilter"),
-			registerWithArgs(deviceshare.Name, koordinatorFactory(t, deviceshare.New), deviceShareArgs(), "PreFilter"),
-			registerWithArgs(coscheduling.Name, coschedulingFactory(t), coschedulingArgs(), "PreFilter"),
-			registerWithArgs(elasticquota.Name, elasticQuotaFactory(t), elasticQuotaArgs(), "PreFilter"),
+// TestProfileSignature_ShippedProfileEnablesSignatures mirrors the preFilter
+// list in config/manager/scheduler-config.yaml, including SchedulingHint and
+// Reservation, and verifies that homogeneous ReplicaSet pods produce a
+// non-empty, identical signature.
+func TestProfileSignature_ShippedProfileEnablesSignatures(t *testing.T) {
+	mkPod := func(name string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default", UID: types.UID(name),
+				Labels: map[string]string{"app": "nginx"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "nginx-rs", UID: "rs-uid",
+				}},
+			},
+			Spec: corev1.PodSpec{SchedulerName: "koord-scheduler"},
 		}
 	}
+	shipped := []schedulertesting.RegisterPluginFunc{
+		registerWithArgs(schedulinghint.Name, koordinatorFactory(t, schedulinghint.New), schedulingHintArgs(), "PreFilter"),
+		registerWithArgs(reservation.Name, koordinatorFactory(t, reservation.New), reservationArgs(), "PreFilter"),
+		registerWithArgs(nodenumaresource.Name, nodeNUMAFactory(t), nodeNUMAArgs(), "PreFilter"),
+		registerWithArgs(deviceshare.Name, koordinatorFactory(t, deviceshare.New), deviceShareArgs(), "PreFilter"),
+		registerWithArgs(coscheduling.Name, coschedulingFactory(t), coschedulingArgs(), "PreFilter"),
+		registerWithArgs(elasticquota.Name, elasticQuotaFactory(t), elasticQuotaArgs(), "PreFilter"),
+	}
 
-	withoutHint := newRealPluginFramework(t, signers()...)
-	require.NotEmpty(t, withoutHint.SignPod(context.TODO(), pod, false),
-		"the five signing plugins from the shipped list do produce a signature on their own")
-
-	shipped := append([]schedulertesting.RegisterPluginFunc{
-		schedulertesting.RegisterPluginAsExtensions(
-			schedulinghint.Name, koordinatorFactory(t, schedulinghint.New), "PreFilter"),
-	}, signers()...)
-	assert.Empty(t, newRealPluginFramework(t, shipped...).SignPod(context.TODO(), pod, false),
-		"SchedulingHint leads the shipped preFilter list, so signatures are off in the default deployment")
+	fh := newRealPluginFramework(t, shipped...)
+	sigA := fh.SignPod(context.TODO(), mkPod("nginx-1"), false)
+	sigB := fh.SignPod(context.TODO(), mkPod("nginx-2"), false)
+	require.NotEmpty(t, sigA, "shipped default profile must produce a non-empty signature")
+	assert.Equal(t, sigA, sigB, "homogeneous ReplicaSet pods must share the same signature in the shipped profile")
 }
