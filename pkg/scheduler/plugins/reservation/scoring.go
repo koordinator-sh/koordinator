@@ -261,29 +261,48 @@ func (pl *Plugin) NormalizeScore(ctx context.Context, state fwktype.CycleState, 
 
 func (pl *Plugin) ScoreReservation(ctx context.Context, cycleState fwktype.CycleState, pod *corev1.Pod, rInfo *frameworkext.ReservationInfo, nodeName string) (int64, *fwktype.Status) {
 	state := getStateData(cycleState)
-	preemptibleInRR := state.preemptibleInRRs[nodeName][rInfo.UID()]
+	var preemptibleInRR corev1.ResourceList
+	if !state.preemptibleUnused.Load() {
+		state.preemptLock.RLock()
+		preemptibleInRR = state.preemptibleInRRs[nodeName][rInfo.UID()]
+		state.preemptLock.RUnlock()
+	}
 	allocated := rInfo.Allocated
 	if len(preemptibleInRR) > 0 {
 		allocated = quotav1.SubtractWithNonNegativeResult(allocated, preemptibleInRR)
 		allocated = quotav1.Mask(allocated, rInfo.ResourceNames)
 	}
 
-	requested := resourceapi.PodRequests(pod, resourceapi.PodResourcesOptions{})
-	requested = quotav1.Add(requested, allocated)
-	resources := quotav1.RemoveZeros(rInfo.Allocatable)
-
-	w := int64(len(resources))
-	if w <= 0 {
-		return 0, nil
+	var podRequested corev1.ResourceList
+	if state.rInfo == nil && state.podRequests != nil && pod.Spec.NodeName == "" {
+		podRequested = state.podRequests
+	} else {
+		podRequested = resourceapi.PodRequests(pod, resourceapi.PodResourcesOptions{})
 	}
 
 	// Here we use MostAllocated (simply set all weights as 1.0)
-	var s int64
-	for resource, capacity := range resources {
-		req := requested[resource]
+	var s, w int64
+	for resourceName, capacity := range rInfo.Allocatable {
+		if capacity.IsZero() {
+			continue
+		}
+		w++
+		req, hasReq := podRequested[resourceName]
+		alloc, hasAlloc := allocated[resourceName]
+		if hasReq && hasAlloc {
+			req = req.DeepCopy()
+			req.Add(alloc)
+		} else if hasAlloc {
+			req = alloc
+		} else if !hasReq {
+			continue
+		}
 		if req.Cmp(capacity) <= 0 {
 			s += fwktype.MaxNodeScore * req.MilliValue() / capacity.MilliValue()
 		}
+	}
+	if w <= 0 {
+		return 0, nil
 	}
 	return s / w, nil
 }

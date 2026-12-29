@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/btree"
 	corev1 "k8s.io/api/core/v1"
@@ -68,6 +69,14 @@ func newPreAllocatablePodCache() *preAllocatablePodCache {
 	}
 }
 
+type nodeMatchableSnapshot struct {
+	items atomic.Pointer[[]*frameworkext.ReservationInfo]
+}
+
+type nodeListSnapshot struct {
+	nodes []string
+}
+
 type reservationCache struct {
 	reservationLister  schedulinglister.ReservationLister
 	lock               sync.RWMutex
@@ -75,6 +84,16 @@ type reservationCache struct {
 	reservationsOnNode map[string]map[types.UID]struct{} // all reservations on node
 	matchableOnNode    map[string]map[types.UID]struct{} // look up available reservations on node
 	allocatedOnNode    map[string]map[types.UID]struct{} // look up allocated available reservations on node
+
+	// Lock-free read snapshots synchronized by writes under lock.
+	// Published *frameworkext.ReservationInfo pointers are copy-on-write immutable
+	// and pre-calculated so parallel scheduling workers read without taking lock
+	// or cloning per reservation.
+	matchableSnapshots     map[string]*nodeMatchableSnapshot
+	matchableSnapshotsSync sync.Map // nodeName (string) -> *nodeMatchableSnapshot
+	matchableNodeCount     atomic.Int64
+	matchableNodesSnap     atomic.Pointer[nodeListSnapshot]
+	allocatedNodesSnap     atomic.Pointer[nodeListSnapshot]
 	// preAllocatablePodsOnNode caches sorted pre-allocatable candidate pods per node
 	// Uses btree for automatic ordering by priority
 	preAllocatablePodsOnNode map[string]*preAllocatablePodCache
@@ -155,6 +174,7 @@ func newReservationCache(reservationLister schedulinglister.ReservationLister) *
 		reservationsOnNode:       map[string]map[types.UID]struct{}{},
 		matchableOnNode:          map[string]map[types.UID]struct{}{},
 		allocatedOnNode:          map[string]map[types.UID]struct{}{},
+		matchableSnapshots:       map[string]*nodeMatchableSnapshot{},
 		preAllocatablePodsOnNode: map[string]*preAllocatablePodCache{},
 	}
 	cache.preAllocatableLabelKey = apiext.LabelPodPreAllocatable
@@ -451,18 +471,20 @@ func (cache *reservationCache) FilterByReservationSelector(selector map[string]s
 	// Compute the matched bucket sets OUTSIDE of the cache lock: this only
 	// depends on the immutable indexedPrefixes/indexedKeys config and the
 	// caller-supplied selector, so we can keep the RLock critical section
-	// minimal.
-	var matchedPrefixes []string
-	var matchedKVs map[string]string
+	// minimal. Stack-backed buffers avoid heap allocations for typical small selectors.
+	type kvPair struct {
+		k, v string
+	}
+	var prefixBuf [4]string
+	var kvBuf [4]kvPair
+	matchedPrefixes := prefixBuf[:0]
+	matchedKVs := kvBuf[:0]
 	for k, v := range selector {
 		// exact match wins: do not also consult prefix buckets, otherwise a
 		// selector key that exactly hits the exact white-list would also
 		// match an unrelated prefix that happens to be a strict prefix of k.
 		if cache.matchedKey(k) {
-			if matchedKVs == nil {
-				matchedKVs = map[string]string{}
-			}
-			matchedKVs[k] = v
+			matchedKVs = append(matchedKVs, kvPair{k: k, v: v})
 			continue
 		}
 		p := cache.matchedPrefix(k)
@@ -500,12 +522,12 @@ func (cache *reservationCache) FilterByReservationSelector(selector map[string]s
 			smallest = bn
 		}
 	}
-	for k, v := range matchedKVs {
-		byValue := cache.nodesByExactKV[k]
+	for _, kv := range matchedKVs {
+		byValue := cache.nodesByExactKV[kv.k]
 		if len(byValue) == 0 {
 			return []string{}, true
 		}
-		bn := byValue[v]
+		bn := byValue[kv.v]
 		if len(bn) == 0 {
 			return []string{}, true
 		}
@@ -790,56 +812,139 @@ func (cache *reservationCache) forgetReservation(r *schedulingv1alpha1.Reservati
 	cache.DeleteReservation(r)
 }
 
+func (cache *reservationCache) addMatchableOnNode(nodeName string, uid types.UID) {
+	if nodeName == "" {
+		return
+	}
+	m := cache.matchableOnNode[nodeName]
+	if m == nil {
+		m = map[types.UID]struct{}{}
+		cache.matchableOnNode[nodeName] = m
+		cache.matchableNodesSnap.Store(nil)
+		cache.matchableNodeCount.Store(int64(len(cache.matchableOnNode)))
+	}
+	m[uid] = struct{}{}
+}
+
+func (cache *reservationCache) deleteMatchableOnNode(nodeName string, uid types.UID) {
+	if nodeName == "" {
+		return
+	}
+	m := cache.matchableOnNode[nodeName]
+	if m == nil {
+		return
+	}
+	delete(m, uid)
+	if len(m) == 0 {
+		delete(cache.matchableOnNode, nodeName)
+		cache.matchableNodeCount.Store(int64(len(cache.matchableOnNode)))
+		cache.matchableNodesSnap.Store(nil)
+	}
+}
+
+func (cache *reservationCache) addAllocatedOnNode(nodeName string, uid types.UID) {
+	if nodeName == "" {
+		return
+	}
+	m := cache.allocatedOnNode[nodeName]
+	if m == nil {
+		m = map[types.UID]struct{}{}
+		cache.allocatedOnNode[nodeName] = m
+		cache.allocatedNodesSnap.Store(nil)
+	}
+	m[uid] = struct{}{}
+}
+
+func (cache *reservationCache) deleteAllocatedOnNode(nodeName string, uid types.UID) {
+	if nodeName == "" {
+		return
+	}
+	m := cache.allocatedOnNode[nodeName]
+	if m == nil {
+		return
+	}
+	delete(m, uid)
+	if len(m) == 0 {
+		delete(cache.allocatedOnNode, nodeName)
+		cache.allocatedNodesSnap.Store(nil)
+	}
+}
+
+// syncNodeMatchableSnapshot publishes an immutable per-node slice of matchable
+// ReservationInfo pointers for lock-free readers. Caller MUST hold cache.lock.Lock().
+func (cache *reservationCache) syncNodeMatchableSnapshot(nodeName string) {
+	if nodeName == "" {
+		return
+	}
+	rOnNode := cache.matchableOnNode[nodeName]
+	if len(rOnNode) == 0 {
+		if snap, ok := cache.matchableSnapshots[nodeName]; ok {
+			snap.items.Store(nil)
+			delete(cache.matchableSnapshots, nodeName)
+			cache.matchableSnapshotsSync.Delete(nodeName)
+		}
+		return
+	}
+	items := make([]*frameworkext.ReservationInfo, 0, len(rOnNode))
+	for uid := range rOnNode {
+		if rInfo := cache.reservationInfos[uid]; rInfo != nil {
+			if rInfo.Available == nil || rInfo.AllocatedResource == nil {
+				rInfo.RefreshPreCalculated()
+			}
+			items = append(items, rInfo)
+		}
+	}
+	items = items[:len(items):len(items)]
+	snap := cache.matchableSnapshots[nodeName]
+	if snap == nil {
+		snap = &nodeMatchableSnapshot{}
+		cache.matchableSnapshots[nodeName] = snap
+		cache.matchableSnapshotsSync.Store(nodeName, snap)
+	}
+	snap.items.Store(&items)
+}
+
 func (cache *reservationCache) updateReservation(newR *schedulingv1alpha1.Reservation) {
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
 	rInfo := cache.reservationInfos[newR.UID]
 	if rInfo == nil {
 		rInfo = frameworkext.NewReservationInfo(newR)
-		cache.reservationInfos[newR.UID] = rInfo
 	} else {
+		rInfo = rInfo.Clone()
 		rInfo.UpdateReservation(newR)
 	}
+	uid := newR.UID
+	nodeName := newR.Status.NodeName
+	isMatchable := rInfo.IsMatchable()
+	if nodeName != "" && isMatchable && (rInfo.Available == nil || rInfo.AllocatedResource == nil) {
+		rInfo.RefreshPreCalculated()
+	}
+	cache.reservationInfos[uid] = rInfo
 	// refresh the white-list label index. Labels may have changed across updates,
 	// so always remove the previous indexing before re-adding. The outer guard
 	// keeps the disabled-index path free of two function calls on every reservation
 	// event (the function bodies also short-circuit, but inlining is blocked by
 	// the map operations inside, so callers pay the call cost otherwise).
 	if cache.indexEnabled {
-		cache.removeFromIndex(newR.UID)
+		cache.removeFromIndex(uid)
 		cache.addToIndex(rInfo)
 	}
-	uid := newR.UID
-	if nodeName := newR.Status.NodeName; nodeName != "" {
+	if nodeName != "" {
 		cache.updateReservationsOnNode(nodeName, uid)
 		// refresh matchable and allocated
-		if rInfo.IsMatchable() { // matchable
-			if cache.matchableOnNode[nodeName] == nil {
-				cache.matchableOnNode[nodeName] = map[types.UID]struct{}{}
-			}
-			cache.matchableOnNode[nodeName][uid] = struct{}{}
+		if isMatchable { // matchable
+			cache.addMatchableOnNode(nodeName, uid)
 			if rInfo.GetAllocatedPods() > 0 { // allocated
-				if cache.allocatedOnNode[nodeName] == nil {
-					cache.allocatedOnNode[nodeName] = map[types.UID]struct{}{}
-				}
-				cache.allocatedOnNode[nodeName][uid] = struct{}{}
-			} else if cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], uid)
+				cache.addAllocatedOnNode(nodeName, uid)
+			} else {
+				cache.deleteAllocatedOnNode(nodeName, uid)
 			}
 		} else { // not matchable, neither allocated
-			if cache.matchableOnNode[nodeName] != nil {
-				delete(cache.matchableOnNode[nodeName], uid)
-				if len(cache.matchableOnNode[nodeName]) == 0 {
-					delete(cache.matchableOnNode, nodeName)
-				}
-			}
-			if cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], uid)
-				if len(cache.allocatedOnNode[nodeName]) == 0 {
-					delete(cache.allocatedOnNode, nodeName)
-				}
-			}
+			cache.deleteMatchableOnNode(nodeName, uid)
+			cache.deleteAllocatedOnNode(nodeName, uid)
 		}
+		cache.syncNodeMatchableSnapshot(nodeName)
 	}
 }
 
@@ -850,43 +955,35 @@ func (cache *reservationCache) updateReservationIfExists(newR *schedulingv1alpha
 	if rInfo == nil {
 		return
 	}
+	rInfo = rInfo.Clone()
 	rInfo.UpdateReservation(newR)
+	uid := newR.UID
+	nodeName := newR.Status.NodeName
+	isMatchable := rInfo.IsMatchable()
+	if nodeName != "" && isMatchable && (rInfo.Available == nil || rInfo.AllocatedResource == nil) {
+		rInfo.RefreshPreCalculated()
+	}
+	cache.reservationInfos[uid] = rInfo
 	// labels may change across updates; refresh the inverted index in place.
 	// Guarded so the disabled-index path stays call-free on the hot event path.
 	if cache.indexEnabled {
-		cache.removeFromIndex(newR.UID)
+		cache.removeFromIndex(uid)
 		cache.addToIndex(rInfo)
 	}
-	uid := newR.UID
-	if nodeName := newR.Status.NodeName; nodeName != "" {
+	if nodeName != "" {
 		// refresh matchable and allocated
-		if rInfo.IsMatchable() { // matchable
-			if cache.matchableOnNode[nodeName] == nil {
-				cache.matchableOnNode[nodeName] = map[types.UID]struct{}{}
-			}
-			cache.matchableOnNode[nodeName][uid] = struct{}{}
+		if isMatchable { // matchable
+			cache.addMatchableOnNode(nodeName, uid)
 			if rInfo.GetAllocatedPods() > 0 { // allocated
-				if cache.allocatedOnNode[nodeName] == nil {
-					cache.allocatedOnNode[nodeName] = map[types.UID]struct{}{}
-				}
-				cache.allocatedOnNode[nodeName][uid] = struct{}{}
-			} else if cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], uid)
+				cache.addAllocatedOnNode(nodeName, uid)
+			} else {
+				cache.deleteAllocatedOnNode(nodeName, uid)
 			}
 		} else { // not matchable, neither allocated
-			if cache.matchableOnNode[nodeName] != nil {
-				delete(cache.matchableOnNode[nodeName], uid)
-				if len(cache.matchableOnNode[nodeName]) == 0 {
-					delete(cache.matchableOnNode, nodeName)
-				}
-			}
-			if cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], uid)
-				if len(cache.allocatedOnNode[nodeName]) == 0 {
-					delete(cache.allocatedOnNode, nodeName)
-				}
-			}
+			cache.deleteMatchableOnNode(nodeName, uid)
+			cache.deleteAllocatedOnNode(nodeName, uid)
 		}
+		cache.syncNodeMatchableSnapshot(nodeName)
 	}
 }
 
@@ -902,18 +999,9 @@ func (cache *reservationCache) DeleteReservation(r *schedulingv1alpha1.Reservati
 	nodeName := r.Status.NodeName
 	cache.deleteReservationOnNode(nodeName, uid)
 	// refresh matchable and allocated
-	if cache.matchableOnNode[nodeName] != nil {
-		delete(cache.matchableOnNode[nodeName], uid)
-		if len(cache.matchableOnNode[nodeName]) == 0 {
-			delete(cache.matchableOnNode, nodeName)
-		}
-	}
-	if cache.allocatedOnNode[nodeName] != nil {
-		delete(cache.allocatedOnNode[nodeName], uid)
-		if len(cache.allocatedOnNode[nodeName]) == 0 {
-			delete(cache.allocatedOnNode, nodeName)
-		}
-	}
+	cache.deleteMatchableOnNode(nodeName, uid)
+	cache.deleteAllocatedOnNode(nodeName, uid)
+	cache.syncNodeMatchableSnapshot(nodeName)
 	return rInfo
 }
 
@@ -923,8 +1011,8 @@ func (cache *reservationCache) updateReservationOperatingPod(newPod *corev1.Pod,
 	rInfo := cache.reservationInfos[newPod.UID]
 	if rInfo == nil {
 		rInfo = frameworkext.NewReservationInfoFromPod(newPod)
-		cache.reservationInfos[newPod.UID] = rInfo
 	} else {
+		rInfo = rInfo.Clone()
 		rInfo.UpdatePod(newPod)
 	}
 	if currentOwner != nil {
@@ -936,43 +1024,34 @@ func (cache *reservationCache) updateReservationOperatingPod(newPod *corev1.Pod,
 			},
 		})
 	}
+	uid := newPod.UID
+	nodeName := newPod.Spec.NodeName
+	isMatchable := rInfo.IsMatchable()
+	if nodeName != "" && isMatchable && (rInfo.Available == nil || rInfo.AllocatedResource == nil) {
+		rInfo.RefreshPreCalculated()
+	}
+	cache.reservationInfos[uid] = rInfo
 	// refresh white-list index for the operating pod's labels.
 	// Guarded so the disabled-index path stays call-free on the hot pod-event path.
 	if cache.indexEnabled {
-		cache.removeFromIndex(newPod.UID)
+		cache.removeFromIndex(uid)
 		cache.addToIndex(rInfo)
 	}
-	uid := newPod.UID
-	if nodeName := newPod.Spec.NodeName; nodeName != "" {
+	if nodeName != "" {
 		cache.updateReservationsOnNode(nodeName, uid)
 		// refresh matchable and allocated
-		if rInfo.IsMatchable() { // matchable
-			if cache.matchableOnNode[nodeName] == nil {
-				cache.matchableOnNode[nodeName] = map[types.UID]struct{}{}
-			}
-			cache.matchableOnNode[nodeName][uid] = struct{}{}
+		if isMatchable { // matchable
+			cache.addMatchableOnNode(nodeName, uid)
 			if rInfo.GetAllocatedPods() > 0 { // allocated
-				if cache.allocatedOnNode[nodeName] == nil {
-					cache.allocatedOnNode[nodeName] = map[types.UID]struct{}{}
-				}
-				cache.allocatedOnNode[nodeName][uid] = struct{}{}
-			} else if cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], uid)
+				cache.addAllocatedOnNode(nodeName, uid)
+			} else {
+				cache.deleteAllocatedOnNode(nodeName, uid)
 			}
 		} else { // not matchable, neither allocated
-			if cache.matchableOnNode[nodeName] != nil {
-				delete(cache.matchableOnNode[nodeName], uid)
-				if len(cache.matchableOnNode[nodeName]) == 0 {
-					delete(cache.matchableOnNode, nodeName)
-				}
-			}
-			if cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], uid)
-				if len(cache.allocatedOnNode[nodeName]) == 0 {
-					delete(cache.allocatedOnNode, nodeName)
-				}
-			}
+			cache.deleteMatchableOnNode(nodeName, uid)
+			cache.deleteAllocatedOnNode(nodeName, uid)
 		}
+		cache.syncNodeMatchableSnapshot(nodeName)
 	}
 }
 
@@ -987,18 +1066,9 @@ func (cache *reservationCache) deleteReservationOperatingPod(pod *corev1.Pod) {
 	nodeName := pod.Spec.NodeName
 	cache.deleteReservationOnNode(nodeName, uid)
 	// refresh matchable and allocated
-	if cache.matchableOnNode[nodeName] != nil {
-		delete(cache.matchableOnNode[nodeName], uid)
-		if len(cache.matchableOnNode[nodeName]) == 0 {
-			delete(cache.matchableOnNode, nodeName)
-		}
-	}
-	if cache.allocatedOnNode[nodeName] != nil {
-		delete(cache.allocatedOnNode[nodeName], uid)
-		if len(cache.allocatedOnNode[nodeName]) == 0 {
-			delete(cache.allocatedOnNode, nodeName)
-		}
-	}
+	cache.deleteMatchableOnNode(nodeName, uid)
+	cache.deleteAllocatedOnNode(nodeName, uid)
+	cache.syncNodeMatchableSnapshot(nodeName)
 }
 
 func (cache *reservationCache) assumePod(reservationUID types.UID, pod *corev1.Pod) error {
@@ -1028,19 +1098,17 @@ func (cache *reservationCache) addPods(reservationUID types.UID, pods []*corev1.
 	if rInfo.IsTerminating() {
 		return fmt.Errorf("target reservation is terminating")
 	}
+	rInfo = rInfo.Clone()
 	for _, pod := range pods {
 		rInfo.AddAssignedPod(pod)
 	}
+	cache.reservationInfos[reservationUID] = rInfo
+	nodeName := rInfo.GetNodeName()
 	// update allocated cache
 	if rInfo.IsMatchable() && rInfo.GetAllocatedPods() > 0 {
-		nodeName := rInfo.GetNodeName()
-		if nodeName != "" {
-			if cache.allocatedOnNode[nodeName] == nil {
-				cache.allocatedOnNode[nodeName] = map[types.UID]struct{}{}
-			}
-			cache.allocatedOnNode[nodeName][reservationUID] = struct{}{}
-		}
+		cache.addAllocatedOnNode(nodeName, reservationUID)
 	}
+	cache.syncNodeMatchableSnapshot(nodeName)
 	return nil
 }
 
@@ -1048,33 +1116,57 @@ func (cache *reservationCache) updatePod(oldReservationUID, newReservationUID ty
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
 
+	if oldReservationUID == newReservationUID {
+		rInfo := cache.reservationInfos[oldReservationUID]
+		if rInfo == nil || (oldPod == nil && newPod == nil) {
+			return
+		}
+		rInfo = rInfo.Clone()
+		if oldPod != nil {
+			rInfo.RemoveAssignedPod(oldPod)
+		}
+		if newPod != nil {
+			rInfo.AddAssignedPod(newPod)
+		}
+		cache.reservationInfos[oldReservationUID] = rInfo
+		nodeName := rInfo.GetNodeName()
+		if rInfo.IsMatchable() && rInfo.GetAllocatedPods() > 0 {
+			cache.addAllocatedOnNode(nodeName, oldReservationUID)
+		} else if rInfo.GetAllocatedPods() == 0 {
+			cache.deleteAllocatedOnNode(nodeName, oldReservationUID)
+		}
+		cache.syncNodeMatchableSnapshot(nodeName)
+		return
+	}
+
+	var oldNodeName, newNodeName string
 	oldRInfo := cache.reservationInfos[oldReservationUID]
 	if oldRInfo != nil && oldPod != nil {
+		oldRInfo = oldRInfo.Clone()
 		oldRInfo.RemoveAssignedPod(oldPod)
+		cache.reservationInfos[oldReservationUID] = oldRInfo
+		oldNodeName = oldRInfo.GetNodeName()
 		// update allocated cache for old reservation
 		if oldRInfo.GetAllocatedPods() == 0 {
-			nodeName := oldRInfo.GetNodeName()
-			if nodeName != "" && cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], oldReservationUID)
-				if len(cache.allocatedOnNode[nodeName]) == 0 {
-					delete(cache.allocatedOnNode, nodeName)
-				}
-			}
+			cache.deleteAllocatedOnNode(oldNodeName, oldReservationUID)
 		}
 	}
 	newRInfo := cache.reservationInfos[newReservationUID]
 	if newRInfo != nil && newPod != nil {
+		newRInfo = newRInfo.Clone()
 		newRInfo.AddAssignedPod(newPod)
+		cache.reservationInfos[newReservationUID] = newRInfo
+		newNodeName = newRInfo.GetNodeName()
 		// update allocated cache for new reservation
 		if newRInfo.IsMatchable() && newRInfo.GetAllocatedPods() > 0 {
-			nodeName := newRInfo.GetNodeName()
-			if nodeName != "" {
-				if cache.allocatedOnNode[nodeName] == nil {
-					cache.allocatedOnNode[nodeName] = map[types.UID]struct{}{}
-				}
-				cache.allocatedOnNode[nodeName][newReservationUID] = struct{}{}
-			}
+			cache.addAllocatedOnNode(newNodeName, newReservationUID)
 		}
+	}
+	if oldNodeName != "" {
+		cache.syncNodeMatchableSnapshot(oldNodeName)
+	}
+	if newNodeName != "" && newNodeName != oldNodeName {
+		cache.syncNodeMatchableSnapshot(newNodeName)
 	}
 }
 
@@ -1088,19 +1180,17 @@ func (cache *reservationCache) deletePods(reservationUID types.UID, pods []*core
 
 	rInfo := cache.reservationInfos[reservationUID]
 	if rInfo != nil {
+		rInfo = rInfo.Clone()
 		for _, pod := range pods {
 			rInfo.RemoveAssignedPod(pod)
 		}
+		cache.reservationInfos[reservationUID] = rInfo
+		nodeName := rInfo.GetNodeName()
 		// update allocated cache
 		if rInfo.GetAllocatedPods() == 0 {
-			nodeName := rInfo.GetNodeName()
-			if nodeName != "" && cache.allocatedOnNode[nodeName] != nil {
-				delete(cache.allocatedOnNode[nodeName], reservationUID)
-				if len(cache.allocatedOnNode[nodeName]) == 0 {
-					delete(cache.allocatedOnNode, nodeName)
-				}
-			}
+			cache.deleteAllocatedOnNode(nodeName, reservationUID)
 		}
+		cache.syncNodeMatchableSnapshot(nodeName)
 	}
 }
 
@@ -1135,39 +1225,74 @@ func (cache *reservationCache) GetReservationInfoByPod(pod *corev1.Pod, nodeName
 	return target
 }
 
+// listMatchableReservationsOnNode returns an immutable snapshot slice (cap == len)
+// of matchable ReservationInfos on nodeName without taking cache.lock.
+// Callers MUST treat the returned slice and its elements as read-only.
+func (cache *reservationCache) listMatchableReservationsOnNode(nodeName string) []*frameworkext.ReservationInfo {
+	if cache.matchableNodeCount.Load() == 0 {
+		return nil
+	}
+	v, ok := cache.matchableSnapshotsSync.Load(nodeName)
+	if !ok {
+		return nil
+	}
+	ptr := v.(*nodeMatchableSnapshot).items.Load()
+	if ptr == nil {
+		return nil
+	}
+	return *ptr
+}
+
 func (cache *reservationCache) ListAllNodes(matchable bool) []string {
 	// list a subset of nodes which has any available reservations.
 	// If matchable = false, we suppose the caller wants only the available reservations with allocated pods.
 	// If matchable = true, where the caller can match any available reservations, we return nodes having available reservations.
-	// To efficiently implement this, we may need to maintain two maps: one for allocated reservations and one for available reservations.
-	cache.lock.RLock()
-	defer cache.lock.RUnlock()
-	if len(cache.matchableOnNode) == 0 {
+	if cache.matchableNodeCount.Load() == 0 {
 		return nil
 	}
 	if matchable {
+		if snap := cache.matchableNodesSnap.Load(); snap != nil {
+			return snap.nodes
+		}
+		cache.lock.Lock()
+		defer cache.lock.Unlock()
+		if snap := cache.matchableNodesSnap.Load(); snap != nil {
+			return snap.nodes
+		}
+		if len(cache.matchableOnNode) == 0 {
+			return nil
+		}
 		nodes := make([]string, 0, len(cache.matchableOnNode))
 		for k := range cache.matchableOnNode {
 			nodes = append(nodes, k)
 		}
+		nodes = nodes[:len(nodes):len(nodes)]
+		cache.matchableNodesSnap.Store(&nodeListSnapshot{nodes: nodes})
 		return nodes
+	}
+	if snap := cache.allocatedNodesSnap.Load(); snap != nil {
+		return snap.nodes
+	}
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+	if snap := cache.allocatedNodesSnap.Load(); snap != nil {
+		return snap.nodes
+	}
+	if len(cache.matchableOnNode) == 0 {
+		return nil
 	}
 	nodes := make([]string, 0, len(cache.allocatedOnNode))
 	for k := range cache.allocatedOnNode {
 		nodes = append(nodes, k)
 	}
+	nodes = nodes[:len(nodes):len(nodes)]
+	cache.allocatedNodesSnap.Store(&nodeListSnapshot{nodes: nodes})
 	return nodes
 }
 
 func (cache *reservationCache) ForEachMatchableReservationOnNode(nodeName string, fn func(rInfo *frameworkext.ReservationInfo) (bool, *fwktype.Status)) *fwktype.Status {
-	cache.lock.RLock()
-	defer cache.lock.RUnlock()
-	rOnNode := cache.matchableOnNode[nodeName]
-	if len(rOnNode) == 0 {
-		return nil
-	}
-	for uid := range rOnNode {
-		rInfo := cache.reservationInfos[uid]
+	rInfos := cache.listMatchableReservationsOnNode(nodeName)
+	for _, rInfo := range rInfos {
 		beContinue, status := fn(rInfo)
 		if !status.IsSuccess() {
 			return status

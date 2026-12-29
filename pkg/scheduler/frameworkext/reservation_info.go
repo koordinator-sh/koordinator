@@ -42,21 +42,22 @@ import (
 )
 
 type ReservationInfo struct {
-	Reservation           *schedulingv1alpha1.Reservation
-	Pod                   *corev1.Pod
-	ResourceNames         []corev1.ResourceName
-	Allocatable           corev1.ResourceList // RO
-	Allocated             corev1.ResourceList // RO
-	Reserved              corev1.ResourceList // reserved inside the reservation
-	Available             *framework.Resource // pre-calculated info: Allocatable - Reserved - Allocated
-	AllocatedResource     *framework.Resource // pre-calculated info: Allocated
-	Non0AllocatedMilliCPU int64               // pre-calculated info: non-zero milli-CPU of Allocated
-	Non0AllocatedMem      int64               // pre-calculated info: non-zero Memory of Allocated
-	AllocatablePorts      fwktype.HostPortInfo
-	AllocatedPorts        fwktype.HostPortInfo
-	AssignedPods          map[types.UID]*PodRequirement
-	OwnerMatchers         []reservationutil.ReservationOwnerMatcher
-	ParseError            error
+	Reservation            *schedulingv1alpha1.Reservation
+	Pod                    *corev1.Pod
+	ResourceNames          []corev1.ResourceName
+	Allocatable            corev1.ResourceList // RO
+	Allocated              corev1.ResourceList // RO
+	Reserved               corev1.ResourceList // reserved inside the reservation
+	Available              *framework.Resource // pre-calculated info: Allocatable - Reserved - Allocated
+	AllocatedResource      *framework.Resource // pre-calculated info: Allocated
+	hasFractionalAllocated bool                // pre-calculated: true if any Allocated quantity rounds during Resource conversion
+	Non0AllocatedMilliCPU  int64               // pre-calculated info: non-zero milli-CPU of Allocated
+	Non0AllocatedMem       int64               // pre-calculated info: non-zero Memory of Allocated
+	AllocatablePorts       fwktype.HostPortInfo
+	AllocatedPorts         fwktype.HostPortInfo
+	AssignedPods           map[types.UID]*PodRequirement
+	OwnerMatchers          []reservationutil.ReservationOwnerMatcher
+	ParseError             error
 }
 
 type PodRequirement struct {
@@ -327,35 +328,28 @@ func (ri *ReservationInfo) GetTaints() []corev1.Taint {
 	return nil
 }
 
-// MatchReservationAffinity returns the statuses of whether the reservation affinity matches, whether the reservation
-// taints are tolerated, and whether the reservation name matches.
+// MatchReservationAffinity returns whether the reservation matches the reservation affinity.
 func (ri *ReservationInfo) MatchReservationAffinity(reservationAffinity *reservationutil.RequiredReservationAffinity, node *corev1.Node) bool {
-	if reservationAffinity != nil {
-		fakeNode := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: ri.GetName(),
-			},
-		}
-		reservationLabels := ri.GetObject().GetLabels()
-		if k8sfeature.DefaultFeatureGate.Enabled(features.OmitNodeLabelsForReservation) {
-			// In this case, we suppose the necessary node labels have been patched to the reservation.
-			fakeNode.Labels = reservationLabels
-		} else {
-			// NOTE: There are some special scenarios.
-			// For example, the AZ where the Pod wants to select the Reservation is cn-hangzhou, but the Reservation itself
-			// does not have this information, so it needs to perceive the label of the Node when Matching Affinity.
-			nodeLabels := node.GetLabels()
-			fakeNode.Labels = make(map[string]string, len(nodeLabels)+len(reservationLabels))
-			for k, v := range nodeLabels {
-				fakeNode.Labels[k] = v
-			}
-			for k, v := range reservationLabels {
-				fakeNode.Labels[k] = v
-			}
-		}
-		return reservationAffinity.MatchAffinity(fakeNode)
+	if reservationAffinity == nil {
+		return true
 	}
-	return true
+	return ri.MatchReservationAffinityWithOptions(reservationAffinity, node, k8sfeature.DefaultFeatureGate.Enabled(features.OmitNodeLabelsForReservation))
+}
+
+// MatchReservationAffinityWithOptions matches reservation affinity with an already-resolved
+// omitNodeLabels flag, avoiding repeated feature-gate checks on hot scheduling paths.
+func (ri *ReservationInfo) MatchReservationAffinityWithOptions(reservationAffinity *reservationutil.RequiredReservationAffinity, node *corev1.Node, omitNodeLabels bool) bool {
+	if reservationAffinity == nil {
+		return true
+	}
+	reservationLabels := ri.GetObject().GetLabels()
+	var nodeLabels map[string]string
+	if !omitNodeLabels && node != nil {
+		// Some scenarios select reservations by node attributes (e.g. topology zone)
+		// that are not copied onto the reservation object itself.
+		nodeLabels = node.GetLabels()
+	}
+	return reservationAffinity.MatchOverlay(reservationLabels, nodeLabels, ri.GetName())
 }
 
 func (ri *ReservationInfo) MatchExactMatchSpec(podRequests corev1.ResourceList, spec *apiext.ExactMatchReservationSpec) bool {
@@ -379,21 +373,22 @@ func (ri *ReservationInfo) Clone() *ReservationInfo {
 
 	// use a shallow copy to reduce overhead
 	return &ReservationInfo{
-		Reservation:           ri.Reservation,
-		Pod:                   ri.Pod,
-		ResourceNames:         resourceNames,
-		Allocatable:           ri.Allocatable,
-		Allocated:             ri.Allocated,
-		Reserved:              ri.Reserved,
-		Available:             ri.Available,
-		AllocatedResource:     ri.AllocatedResource,
-		Non0AllocatedMilliCPU: ri.Non0AllocatedMilliCPU,
-		Non0AllocatedMem:      ri.Non0AllocatedMem,
-		AllocatablePorts:      util.CloneHostPorts(ri.AllocatablePorts),
-		AllocatedPorts:        util.CloneHostPorts(ri.AllocatedPorts),
-		AssignedPods:          assignedPods,
-		OwnerMatchers:         ri.OwnerMatchers,
-		ParseError:            ri.ParseError,
+		Reservation:            ri.Reservation,
+		Pod:                    ri.Pod,
+		ResourceNames:          resourceNames,
+		Allocatable:            ri.Allocatable,
+		Allocated:              ri.Allocated,
+		Reserved:               ri.Reserved,
+		Available:              ri.Available,
+		AllocatedResource:      ri.AllocatedResource,
+		hasFractionalAllocated: ri.hasFractionalAllocated,
+		Non0AllocatedMilliCPU:  ri.Non0AllocatedMilliCPU,
+		Non0AllocatedMem:       ri.Non0AllocatedMem,
+		AllocatablePorts:       util.CloneHostPorts(ri.AllocatablePorts),
+		AllocatedPorts:         util.CloneHostPorts(ri.AllocatedPorts),
+		AssignedPods:           assignedPods,
+		OwnerMatchers:          ri.OwnerMatchers,
+		ParseError:             ri.ParseError,
 	}
 }
 
@@ -515,10 +510,24 @@ func (ri *ReservationInfo) RemoveAssignedPod(pod *corev1.Pod) {
 
 func (ri *ReservationInfo) RefreshPreCalculated() {
 	// Reservation available = Allocatable - Allocated - InnerReserved
-	resources := quotav1.SubtractWithNonNegativeResult(quotav1.Subtract(ri.Allocatable, ri.Allocated), ri.Reserved)
-	ri.Available = framework.NewResource(resources)
-	allocatedResource := framework.NewResource(ri.Allocated)
-	ri.AllocatedResource = allocatedResource
+	switch {
+	case len(ri.Allocated) == 0 && len(ri.Reserved) == 0:
+		ri.Available = framework.NewResource(ri.Allocatable)
+	case len(ri.Reserved) == 0:
+		ri.Available = framework.NewResource(quotav1.SubtractWithNonNegativeResult(ri.Allocatable, ri.Allocated))
+	case len(ri.Allocated) == 0:
+		ri.Available = framework.NewResource(quotav1.SubtractWithNonNegativeResult(ri.Allocatable, ri.Reserved))
+	default:
+		resources := quotav1.SubtractWithNonNegativeResult(quotav1.Subtract(ri.Allocatable, ri.Allocated), ri.Reserved)
+		ri.Available = framework.NewResource(resources)
+	}
+	if len(ri.Allocated) == 0 {
+		ri.AllocatedResource = &framework.Resource{}
+		ri.hasFractionalAllocated = false
+	} else {
+		ri.AllocatedResource = framework.NewResource(ri.Allocated)
+		ri.hasFractionalAllocated = hasFractionalResource(ri.Allocated)
+	}
 	if ri.Allocated != nil {
 		non0CPU := GetNonZeroRequestForResource(corev1.ResourceCPU, &ri.Allocated)
 		non0Mem := GetNonZeroRequestForResource(corev1.ResourceMemory, &ri.Allocated)
@@ -540,6 +549,32 @@ func (ri *ReservationInfo) GetAllocatedResource() (*framework.Resource, int64, i
 		ri.RefreshPreCalculated()
 	}
 	return ri.AllocatedResource, ri.Non0AllocatedMilliCPU, ri.Non0AllocatedMem
+}
+
+// HasFractionalAllocated reports whether any quantity in Allocated requires
+// rounding when converted to framework.Resource (sub-millicpu CPU or fractional
+// non-CPU units).
+func (ri *ReservationInfo) HasFractionalAllocated() bool {
+	if ri.AllocatedResource == nil {
+		ri.RefreshPreCalculated()
+	}
+	return ri.hasFractionalAllocated
+}
+
+func hasFractionalResource(rl corev1.ResourceList) bool {
+	var buf [32]byte
+	for rName, q := range rl {
+		if rName == corev1.ResourceCPU {
+			if _, exp := q.AsCanonicalBytes(buf[:0]); exp < -3 {
+				return true
+			}
+			continue
+		}
+		if _, exact := q.AsInt64(); !exact {
+			return true
+		}
+	}
+	return false
 }
 
 // IsMatchable checks if the reservation is available to match any pods.

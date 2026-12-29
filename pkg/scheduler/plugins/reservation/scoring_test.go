@@ -894,3 +894,74 @@ func TestPreScoreWithNominateReservation(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkScoreReservation(b *testing.B) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "bench-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("4Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+	r := &schedulingv1alpha1.Reservation{
+		ObjectMeta: metav1.ObjectMeta{UID: "r-bench", Name: "r-bench"},
+		Spec: schedulingv1alpha1.ReservationSpec{
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("8"),
+									corev1.ResourceMemory: resource.MustParse("16Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Status: schedulingv1alpha1.ReservationStatus{
+			Phase:    schedulingv1alpha1.ReservationAvailable,
+			NodeName: "node-0",
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("8"),
+				corev1.ResourceMemory: resource.MustParse("16Gi"),
+			},
+		},
+	}
+	rInfo := frameworkext.NewReservationInfo(r)
+	rInfo.Allocated = corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("2"),
+		corev1.ResourceMemory: resource.MustParse("4Gi"),
+	}
+	rInfo.RefreshPreCalculated()
+
+	pl := &Plugin{}
+	cycleState := framework.NewCycleState()
+	podReqs := apiresource.PodRequests(pod, apiresource.PodResourcesOptions{})
+	state := &stateData{
+		schedulingStateData: schedulingStateData{
+			podRequests:           podReqs,
+			podRequestsResources:  framework.NewResource(podReqs),
+			podResourceNames:      quotav1.ResourceNames(podReqs),
+			nodeReservationStates: map[string]*nodeReservationState{},
+		},
+	}
+	state.preemptibleUnused.Store(true)
+	cycleState.Write(stateKey, state)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = pl.ScoreReservation(context.Background(), cycleState, pod, rInfo, "node-0")
+	}
+}

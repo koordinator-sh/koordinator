@@ -19,16 +19,15 @@ package reservation
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	quotav1 "k8s.io/apiserver/pkg/quota/v1"
+	k8sfeature "k8s.io/apiserver/pkg/util/feature"
 	resourceapi "k8s.io/component-helpers/resource"
 	schedulingcorev1 "k8s.io/component-helpers/scheduling/corev1"
-	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
 	fwktype "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -36,6 +35,7 @@ import (
 
 	"github.com/koordinator-sh/koordinator/apis/extension"
 	schedulingv1alpha1 "github.com/koordinator-sh/koordinator/apis/scheduling/v1alpha1"
+	"github.com/koordinator-sh/koordinator/pkg/features"
 	"github.com/koordinator-sh/koordinator/pkg/scheduler/frameworkext"
 	"github.com/koordinator-sh/koordinator/pkg/scheduler/metrics"
 	"github.com/koordinator-sh/koordinator/pkg/util"
@@ -86,6 +86,9 @@ func (pl *Plugin) AfterPreFilter(ctx context.Context, cycleState fwktype.CycleSt
 	}
 
 	state := getStateData(cycleState)
+	if len(state.nodeReservationStates) == 0 {
+		return nil
+	}
 
 	var allNodes []string
 	var skipRestoreNodeInfo bool
@@ -101,42 +104,55 @@ func (pl *Plugin) AfterPreFilter(ctx context.Context, cycleState fwktype.CycleSt
 			allNodes = append(allNodes, node)
 		}
 	}
+	if len(allNodes) == 0 {
+		return nil
+	}
 
-	parallelCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errCh := parallelize.NewErrorChannel()
 	nodeInfoLister := pl.handle.SnapshotSharedLister().NodeInfos()
-	checkNode := func(i int) {
-		nodeInfo, err := nodeInfoLister.Get(allNodes[i])
+	restoreNode := func(nodeName string) error {
+		nodeInfo, err := nodeInfoLister.Get(nodeName)
 		if err != nil {
-			klog.Warningf("Failed to get NodeInfo of %s during reservation's AfterPreFilter for pod %v, err: %s", allNodes[i], klog.KObj(pod), err)
-			return
+			klog.Warningf("Failed to get NodeInfo of %s during reservation's AfterPreFilter for pod %v, err: %s", nodeName, klog.KObj(pod), err)
+			return nil
 		}
 		node := nodeInfo.Node()
 		if node == nil {
 			klog.V(4).InfoS("AfterPreFilter failed to get node", "pod", klog.KObj(pod), "nodeInfo", nodeInfo)
-			return
+			return nil
 		}
 
 		nodeRState := state.nodeReservationStates[node.Name]
 		if nodeRState == nil {
-			nodeRState = &nodeReservationState{}
+			return nil
 		}
 		if !nodeRState.finalRestored && (len(nodeRState.matchedOrIgnored) > 0 || len(nodeRState.unmatched) > 0 || len(nodeRState.preAllocatablePods) > 0) {
 			extender := pl.handle.(frameworkext.FrameworkExtender)
 			_, status := restoreReservationResourcesForNode(ctx, cycleState, extender, pod, state.rInfo, nodeInfo, nodeRState, skipRestoreNodeInfo)
 			if !status.IsSuccess() {
-				err = status.AsError()
-				errCh.SendErrorWithCancel(err, cancel)
-				return
+				return status.AsError()
 			}
 		}
+		return nil
 	}
-	pl.handle.Parallelizer().Until(parallelCtx, len(allNodes), checkNode, "transformNodesWithReservationAfterPreFilter")
-	err := errCh.ReceiveError()
-	if err != nil {
-		klog.ErrorS(err, "Failed to restore reservation resources for pod", "pod", klog.KObj(pod))
-		return fwktype.AsStatus(err)
+
+	if len(allNodes) == 1 {
+		if err := restoreNode(allNodes[0]); err != nil {
+			klog.ErrorS(err, "Failed to restore reservation resources for pod", "pod", klog.KObj(pod))
+			return fwktype.AsStatus(err)
+		}
+	} else {
+		parallelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		errCh := parallelize.NewErrorChannel()
+		pl.handle.Parallelizer().Until(parallelCtx, len(allNodes), func(i int) {
+			if err := restoreNode(allNodes[i]); err != nil {
+				errCh.SendErrorWithCancel(err, cancel)
+			}
+		}, "transformNodesWithReservationAfterPreFilter")
+		if err := errCh.ReceiveError(); err != nil {
+			klog.ErrorS(err, "Failed to restore reservation resources for pod", "pod", klog.KObj(pod))
+			return fwktype.AsStatus(err)
+		}
 	}
 
 	cycleState.Write(stateKey, state)
@@ -162,10 +178,11 @@ func (pl *Plugin) prepareMatchReservationStateForNormalPod(ctx context.Context, 
 	}
 	affinityReservationName := reservationAffinity.GetName()
 	isReservationIgnored := extension.IsReservationIgnored(pod)
-	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(pod)
+	requiredNodeAffinity := reservationutil.NewFastNodeAffinity(pod)
 	podRequests := resourceapi.PodRequests(pod, resourceapi.PodResourcesOptions{})
 	// check if the node-level preRestore is required for all nodes in the BeforePreFilter
 	isNodePreRestoreRequired := isPodAllNodesPreRestoreRequired(pod)
+	omitNodeLabels := k8sfeature.DefaultFeatureGate.Enabled(features.OmitNodeLabelsForReservation)
 
 	extender, _ := pl.handle.(frameworkext.FrameworkExtender)
 	if extender != nil { // global preRestore
@@ -175,7 +192,6 @@ func (pl *Plugin) prepareMatchReservationStateForNormalPod(ctx context.Context, 
 		}
 	}
 
-	var stateIndex, diagnosisIndex int32
 	var allNodes []string
 	var skipRestoreNodeInfo bool
 	hintState, hasHint := getSchedulingHint(cycleState)
@@ -204,125 +220,175 @@ func (pl *Plugin) prepareMatchReservationStateForNormalPod(ctx context.Context, 
 			recordReservationSelectorIndexHit(false, 0)
 		}
 	default:
-		allNodes = pl.reservationCache.ListAllNodes(true)
-	}
-	allNodeReservationStates := make([]*nodeReservationState, len(allNodes))
-	allNodeDiagnosisStates := make([]*nodeDiagnosisState, len(allNodes))
-	parallelCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errCh := parallelize.NewErrorChannel()
-	nodeInfoLister := pl.handle.SnapshotSharedLister().NodeInfos()
-	processNode := func(i int) {
-		nodeInfo, err := nodeInfoLister.Get(allNodes[i])
-		if err != nil {
-			klog.Warningf("Failed to get NodeInfo of %s during reservation's BeforePreFilter for pod: %v, err: %v", allNodes[i], klog.KObj(pod), err)
-			return
-		}
-		node := nodeInfo.Node()
-		if node == nil {
-			klog.V(4).InfoS("BeforePreFilter failed to get node", "pod", klog.KObj(pod), "nodeInfo", nodeInfo)
-			return
-		}
-		nodeName := node.Name
-
-		if specificNodes.Len() > 0 {
-			if !specificNodes.Has(nodeName) {
-				return
+		if specificNodes.Len() > 0 && int64(specificNodes.Len()) < pl.reservationCache.matchableNodeCount.Load() {
+			allNodes = make([]string, 0, specificNodes.Len())
+			for nodeName := range specificNodes {
+				if len(pl.reservationCache.listMatchableReservationsOnNode(nodeName)) > 0 {
+					allNodes = append(allNodes, nodeName)
+				}
 			}
-		} else if match, _ := requiredNodeAffinity.Match(node); !match {
-			return
-		}
-
-		var unmatched, matchedOrIgnored []*frameworkext.ReservationInfo
-		diagnosisState := &nodeDiagnosisState{
-			nodeName:                 nodeName,
-			ignored:                  0,
-			ownerMatched:             0,
-			nameUnmatched:            0,
-			isUnschedulableUnmatched: 0,
-			affinityUnmatched:        0,
-			notExactMatched:          0,
-			taintsUnmatched:          0,
-			taintsUnmatchedReasons:   map[string]int{},
-		}
-
-		status := pl.reservationCache.ForEachMatchableReservationOnNode(nodeName, func(rInfo *frameworkext.ReservationInfo) (bool, *fwktype.Status) {
-			// check if the reservation matches or can be ignored by the pod
-			isMatchedOrIgnored := checkReservationMatchedOrIgnored(pod, rInfo, diagnosisState, node, podRequests, reservationAffinity, exactMatchReservationSpec, affinityReservationName, isReservationIgnored)
-
-			if isMatchedOrIgnored { // reservation is matched or ignored for the pod
-				matchedOrIgnored = append(matchedOrIgnored, rInfo.Clone())
-			} else if rInfo.GetAllocatedPods() > 0 { // reservation is unmatched and not ignored
-				unmatched = append(unmatched, rInfo.Clone())
-			}
-
-			return true, nil
-		})
-		if !status.IsSuccess() {
-			err = status.AsError()
-			klog.ErrorS(err, "Failed to forEach reservations on node", "pod", klog.KObj(pod), "node", nodeName)
-			errCh.SendErrorWithCancel(err, cancel)
-			return
-		}
-
-		if diagnosisState.ignored > 0 || diagnosisState.ownerMatched > 0 {
-			idx := atomic.AddInt32(&diagnosisIndex, 1)
-			allNodeDiagnosisStates[idx-1] = diagnosisState
-		}
-
-		if len(matchedOrIgnored) == 0 && len(unmatched) == 0 {
-			return
-		}
-
-		// The Pod declares a ReservationAffinity, which means that the Pod must reuse the Reservation resources,
-		// but there are no matching Reservations, which means that the node itself does not need to be processed.
-		// We can end early to avoid meaningless operations.
-		if reservationAffinity != nil && len(matchedOrIgnored) == 0 {
-			return
-		}
-
-		nodeRState := &nodeReservationState{
-			nodeName:         nodeName,
-			matchedOrIgnored: matchedOrIgnored,
-			unmatched:        unmatched,
-		}
-
-		// LazyReservationRestore indicates whether to restore reserved resources for the scheduling pod lazily.
-		// If it is disabled, the reserved resources are ensured to restore in BeforePreFilter/PreFilter phase, where all
-		// nodes related to reservations will restore reserved resources and refresh node snapshots in the next cycle.
-		// If it is enabled, the reserved resources are delayed to restore in Filter phase when the pod does not specify
-		// any pod affinity/anti-affinity or topologySpreadConstraints, it can reduce resource restoration overhead
-		// especially when there are a large scale of reservations. However, it does not ensure the correctness of the
-		// existing pod affinities, so it is disabled by default.
-		if !pl.enableLazyReservationRestore {
-			_, status = restoreReservationResourcesForNode(ctx, cycleState, extender, pod, nil, nodeInfo, nodeRState, skipRestoreNodeInfo)
-			if !status.IsSuccess() {
-				err = status.AsError()
-				errCh.SendErrorWithCancel(err, cancel)
-				return
-			}
-		} else if isNodePreRestoreRequired { // the pre restoration is required in the BeforePreFilter
-			err = preRestoreReservationResourcesForNode(logger, extender, pod, nil, nodeInfo, nodeRState, skipRestoreNodeInfo)
-			if err != nil {
-				errCh.SendErrorWithCancel(err, cancel)
-				return
-			}
-		}
-
-		if len(matchedOrIgnored) > 0 || len(unmatched) > 0 {
-			index := atomic.AddInt32(&stateIndex, 1)
-			allNodeReservationStates[index-1] = nodeRState
+		} else {
+			allNodes = pl.reservationCache.ListAllNodes(true)
 		}
 	}
-	pl.handle.Parallelizer().Until(parallelCtx, len(allNodes), processNode, "transformNodesWithReservation")
-	err = errCh.ReceiveError()
-	if err != nil {
-		klog.ErrorS(err, "Failed to find matched or unmatched reservations", "pod", klog.KObj(pod))
-		return nil, false, fwktype.AsStatus(err)
+
+	var chunkStates [][]*nodeReservationState
+	var chunkDiagnosis [][]*nodeDiagnosisState
+	if n := len(allNodes); n > 0 {
+		chunkSize, numChunks := computeNodeChunking(n, pl.enableLazyReservationRestore && !isNodePreRestoreRequired)
+		chunkStates = make([][]*nodeReservationState, numChunks)
+		chunkDiagnosis = make([][]*nodeDiagnosisState, numChunks)
+		nodeInfoLister := pl.handle.SnapshotSharedLister().NodeInfos()
+
+		processChunk := func(chunkIdx, start, end int) error {
+			const slabSize = 8
+			var localStates []*nodeReservationState
+			var localDiagnosis []*nodeDiagnosisState
+			var stateSlab *[slabSize]nodeReservationState
+			var diagSlab *[slabSize]nodeDiagnosisState
+			stateSlabIdx := slabSize
+			diagSlabIdx := slabSize
+
+			for i := start; i < end; i++ {
+				nodeInfo, err := nodeInfoLister.Get(allNodes[i])
+				if err != nil {
+					klog.Warningf("Failed to get NodeInfo of %s during reservation's BeforePreFilter for pod: %v, err: %v", allNodes[i], klog.KObj(pod), err)
+					continue
+				}
+				node := nodeInfo.Node()
+				if node == nil {
+					klog.V(4).InfoS("BeforePreFilter failed to get node", "pod", klog.KObj(pod), "nodeInfo", nodeInfo)
+					continue
+				}
+				nodeName := node.Name
+
+				if specificNodes.Len() > 0 {
+					if !specificNodes.Has(nodeName) {
+						continue
+					}
+				} else if requiredNodeAffinity != nil && !requiredNodeAffinity.Match(node) {
+					continue
+				}
+
+				rInfos := pl.reservationCache.listMatchableReservationsOnNode(nodeName)
+				if len(rInfos) == 0 {
+					continue
+				}
+
+				var unmatched, matchedOrIgnored []*frameworkext.ReservationInfo
+				diagnosisState := nodeDiagnosisState{
+					nodeName: nodeName,
+				}
+
+				if len(rInfos) == 1 {
+					rInfo := rInfos[0]
+					if checkReservationMatchedOrIgnored(pod, rInfo, &diagnosisState, node, podRequests, reservationAffinity, exactMatchReservationSpec, affinityReservationName, isReservationIgnored, omitNodeLabels) {
+						matchedOrIgnored = rInfos
+					} else if reservationAffinity == nil && rInfo.GetAllocatedPods() > 0 {
+						unmatched = rInfos
+					}
+				} else {
+					for _, rInfo := range rInfos {
+						// check if the reservation matches or can be ignored by the pod
+						isMatchedOrIgnored := checkReservationMatchedOrIgnored(pod, rInfo, &diagnosisState, node, podRequests, reservationAffinity, exactMatchReservationSpec, affinityReservationName, isReservationIgnored, omitNodeLabels)
+
+						if isMatchedOrIgnored { // reservation is matched or ignored for the pod
+							matchedOrIgnored = append(matchedOrIgnored, rInfo)
+						} else if rInfo.GetAllocatedPods() > 0 { // reservation is unmatched and not ignored
+							unmatched = append(unmatched, rInfo)
+						}
+					}
+				}
+
+				if diagnosisState.ignored > 0 || diagnosisState.ownerMatched > 0 {
+					if diagSlabIdx == slabSize {
+						diagSlab = new([slabSize]nodeDiagnosisState)
+						diagSlabIdx = 0
+					}
+					ds := &diagSlab[diagSlabIdx]
+					diagSlabIdx++
+					*ds = diagnosisState
+					localDiagnosis = append(localDiagnosis, ds)
+				}
+
+				if len(matchedOrIgnored) == 0 && len(unmatched) == 0 {
+					continue
+				}
+
+				// The Pod declares a ReservationAffinity, which means that the Pod must reuse the Reservation resources,
+				// but there are no matching Reservations, which means that the node itself does not need to be processed.
+				// We can end early to avoid meaningless operations.
+				if reservationAffinity != nil && len(matchedOrIgnored) == 0 {
+					continue
+				}
+
+				if stateSlabIdx == slabSize {
+					stateSlab = new([slabSize]nodeReservationState)
+					stateSlabIdx = 0
+				}
+				nodeRState := &stateSlab[stateSlabIdx]
+				stateSlabIdx++
+				nodeRState.nodeName = nodeName
+				nodeRState.matchedOrIgnored = matchedOrIgnored
+				nodeRState.unmatched = unmatched
+
+				// LazyReservationRestore indicates whether to restore reserved resources for the scheduling pod lazily.
+				// If it is disabled, the reserved resources are ensured to restore in BeforePreFilter/PreFilter phase, where all
+				// nodes related to reservations will restore reserved resources and refresh node snapshots in the next cycle.
+				// If it is enabled, the reserved resources are delayed to restore in Filter phase when the pod does not specify
+				// any pod affinity/anti-affinity or topologySpreadConstraints, it can reduce resource restoration overhead
+				// especially when there are a large scale of reservations. However, it does not ensure the correctness of the
+				// existing pod affinities, so it is disabled by default.
+				if !pl.enableLazyReservationRestore {
+					_, status := restoreReservationResourcesForNode(ctx, cycleState, extender, pod, nil, nodeInfo, nodeRState, skipRestoreNodeInfo)
+					if !status.IsSuccess() {
+						return status.AsError()
+					}
+				} else if isNodePreRestoreRequired { // the pre restoration is required in the BeforePreFilter
+					if err := preRestoreReservationResourcesForNode(logger, extender, pod, nil, nodeInfo, nodeRState, skipRestoreNodeInfo); err != nil {
+						return err
+					}
+				}
+
+				localStates = append(localStates, nodeRState)
+			}
+			chunkStates[chunkIdx] = localStates
+			chunkDiagnosis[chunkIdx] = localDiagnosis
+			return nil
+		}
+
+		if numChunks == 1 {
+			if err := processChunk(0, 0, n); err != nil {
+				klog.ErrorS(err, "Failed to find matched or unmatched reservations", "pod", klog.KObj(pod))
+				return nil, false, fwktype.AsStatus(err)
+			}
+		} else {
+			parallelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			errCh := parallelize.NewErrorChannel()
+			pl.handle.Parallelizer().Until(parallelCtx, numChunks, func(chunkIdx int) {
+				start := chunkIdx * chunkSize
+				end := start + chunkSize
+				if end > n {
+					end = n
+				}
+				if err := processChunk(chunkIdx, start, end); err != nil {
+					errCh.SendErrorWithCancel(err, cancel)
+				}
+			}, "transformNodesWithReservation")
+			if err := errCh.ReceiveError(); err != nil {
+				klog.ErrorS(err, "Failed to find matched or unmatched reservations", "pod", klog.KObj(pod))
+				return nil, false, fwktype.AsStatus(err)
+			}
+		}
 	}
 
-	allNodeReservationStates = allNodeReservationStates[:stateIndex]
-	allNodeDiagnosisStates = allNodeDiagnosisStates[:diagnosisIndex]
+	var totalStates, totalDiagnosis int
+	for i := range chunkStates {
+		totalStates += len(chunkStates[i])
+		totalDiagnosis += len(chunkDiagnosis[i])
+	}
+
 	podRequestResources := framework.NewResource(podRequests)
 	state := &stateData{
 		schedulingStateData: schedulingStateData{
@@ -331,22 +397,23 @@ func (pl *Plugin) prepareMatchReservationStateForNormalPod(ctx context.Context, 
 			podRequests:              podRequests,
 			podRequestsResources:     podRequestResources,
 			podResourceNames:         quotav1.ResourceNames(podRequests),
-			preemptible:              map[string]corev1.ResourceList{},
-			preemptibleInRRs:         map[string]map[types.UID]corev1.ResourceList{},
-			nodeReservationStates:    map[string]*nodeReservationState{},
-			nodeReservationDiagnosis: map[string]*nodeDiagnosisState{},
+			nodeReservationStates:    make(map[string]*nodeReservationState, totalStates),
+			nodeReservationDiagnosis: make(map[string]*nodeDiagnosisState, totalDiagnosis),
 		},
 	}
-	for index := range allNodeReservationStates {
-		v := allNodeReservationStates[index]
-		state.nodeReservationStates[v.nodeName] = v
+	state.preemptibleUnused.Store(true)
+	for _, states := range chunkStates {
+		for _, s := range states {
+			state.nodeReservationStates[s.nodeName] = s
+		}
 	}
-	for i := range allNodeDiagnosisStates {
-		v := allNodeDiagnosisStates[i]
-		state.nodeReservationDiagnosis[v.nodeName] = v
+	for _, diags := range chunkDiagnosis {
+		for _, d := range diags {
+			state.nodeReservationDiagnosis[d.nodeName] = d
+		}
 	}
 
-	return state, len(allNodeReservationStates) > 0, nil
+	return state, totalStates > 0, nil
 }
 
 func (pl *Plugin) prepareMatchReservationStateForReservePod(ctx context.Context, cycleState fwktype.CycleState, pod *corev1.Pod) (*stateData, bool, *fwktype.Status) {
@@ -356,10 +423,11 @@ func (pl *Plugin) prepareMatchReservationStateForReservePod(ctx context.Context,
 	if !status.IsSuccess() {
 		return nil, false, status
 	}
-	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(pod)
+	requiredNodeAffinity := reservationutil.NewFastNodeAffinity(pod)
 	podRequests := resourceapi.PodRequests(pod, resourceapi.PodResourcesOptions{})
 	// check if the node-level preRestore is required for all nodes in the BeforePreFilter
 	isNodePreRestoreRequired := isPodAllNodesPreRestoreRequired(pod)
+	omitNodeLabels := k8sfeature.DefaultFeatureGate.Enabled(features.OmitNodeLabelsForReservation)
 
 	isPreAllocation := reservationutil.IsReservePodPreAllocation(pod)
 	rName := reservationutil.GetReservationNameFromReservePod(pod)
@@ -430,159 +498,180 @@ func (pl *Plugin) prepareMatchReservationStateForReservePod(ctx context.Context,
 		}
 	}
 
-	var stateIndex, diagnosisIndex int32
-	allNodeReservationStates := make([]*nodeReservationState, len(allNodes))
-	allNodeDiagnosisStates := make([]*nodeDiagnosisState, len(allNodes))
-	parallelCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errCh := parallelize.NewErrorChannel()
-	nodeInfoLister := pl.handle.SnapshotSharedLister().NodeInfos()
-	processNode := func(i int) {
-		nodeInfo, err := nodeInfoLister.Get(allNodes[i])
-		if err != nil {
-			klog.Warningf("Failed to get NodeInfo of %s during reservation's BeforePreFilter for pod: %v, err: %v", allNodes[i], klog.KObj(pod), err)
-			return
-		}
-		node := nodeInfo.Node()
-		if node == nil {
-			klog.V(4).InfoS("BeforePreFilter failed to get node", "pod", klog.KObj(pod), "nodeInfo", nodeInfo)
-			return
-		}
-		nodeName := node.Name
+	var chunkStates [][]*nodeReservationState
+	var chunkDiagnosis [][]*nodeDiagnosisState
+	if n := len(allNodes); n > 0 {
+		chunkSize, numChunks := computeNodeChunking(n, pl.enableLazyReservationRestore && !isNodePreRestoreRequired)
+		chunkStates = make([][]*nodeReservationState, numChunks)
+		chunkDiagnosis = make([][]*nodeDiagnosisState, numChunks)
+		nodeInfoLister := pl.handle.SnapshotSharedLister().NodeInfos()
 
-		if specificNodes.Len() > 0 {
-			if !specificNodes.Has(nodeName) {
-				return
-			}
-		} else if match, _ := requiredNodeAffinity.Match(node); !match {
-			return
-		}
+		processChunk := func(chunkIdx, start, end int) error {
+			const slabSize = 8
+			var localStates []*nodeReservationState
+			var localDiagnosis []*nodeDiagnosisState
+			var stateSlab *[slabSize]nodeReservationState
+			var diagSlab *[slabSize]nodeDiagnosisState
+			stateSlabIdx := slabSize
+			diagSlabIdx := slabSize
 
-		var unmatched []*frameworkext.ReservationInfo
-		diagnosisState := &nodeDiagnosisState{
-			nodeName:                 nodeName,
-			ignored:                  0,
-			ownerMatched:             0,
-			nameUnmatched:            0,
-			isUnschedulableUnmatched: 0,
-			affinityUnmatched:        0,
-			notExactMatched:          0,
-			taintsUnmatched:          0,
-			taintsUnmatchedReasons:   map[string]int{},
-		}
-
-		status := pl.reservationCache.ForEachMatchableReservationOnNode(nodeName, func(availableRInfo *frameworkext.ReservationInfo) (bool, *fwktype.Status) {
-			unmatched = append(unmatched, availableRInfo.Clone())
-
-			return true, nil
-		})
-		if !status.IsSuccess() {
-			err = status.AsError()
-			klog.ErrorS(err, "Failed to forEach reservations on node", "pod", klog.KObj(pod), "node", nodeName)
-			errCh.SendErrorWithCancel(err, cancel)
-			return
-		}
-
-		// handle pre-allocation
-		var preAllocatablePods []*corev1.Pod
-		if preAllocatableCandidates := preAllocatableCandidatesOnNode[nodeName]; len(preAllocatableCandidates) > 0 {
-			preAllocatablePods = make([]*corev1.Pod, 0, len(preAllocatableCandidates))
-			for _, candidatePod := range preAllocatableCandidatesOnNode[nodeName] {
-				matched, err := checkPreAllocatableMatched(preAllocationMode, rInfo, candidatePod, diagnosisState, node)
+			for i := start; i < end; i++ {
+				nodeInfo, err := nodeInfoLister.Get(allNodes[i])
 				if err != nil {
-					klog.ErrorS(err, "Failed to check pre-allocatable pod for reservation", "pod", klog.KObj(pod), "node", nodeName,
-						"reservation", rName, "preAllocatable", klog.KObj(candidatePod))
+					klog.Warningf("Failed to get NodeInfo of %s during reservation's BeforePreFilter for pod: %v, err: %v", allNodes[i], klog.KObj(pod), err)
 					continue
 				}
-				if matched {
-					preAllocatablePods = append(preAllocatablePods, candidatePod.DeepCopy())
+				node := nodeInfo.Node()
+				if node == nil {
+					klog.V(4).InfoS("BeforePreFilter failed to get node", "pod", klog.KObj(pod), "nodeInfo", nodeInfo)
+					continue
 				}
+				nodeName := node.Name
+
+				if specificNodes.Len() > 0 {
+					if !specificNodes.Has(nodeName) {
+						continue
+					}
+				} else if requiredNodeAffinity != nil && !requiredNodeAffinity.Match(node) {
+					continue
+				}
+
+				unmatched := pl.reservationCache.listMatchableReservationsOnNode(nodeName)
+				diagnosisState := nodeDiagnosisState{
+					nodeName: nodeName,
+				}
+
+				// handle pre-allocation
+				var preAllocatablePods []*corev1.Pod
+				if preAllocatableCandidates := preAllocatableCandidatesOnNode[nodeName]; len(preAllocatableCandidates) > 0 {
+					preAllocatablePods = make([]*corev1.Pod, 0, len(preAllocatableCandidates))
+					for _, candidatePod := range preAllocatableCandidates {
+						matched, err := checkPreAllocatableMatched(preAllocationMode, rInfo, candidatePod, &diagnosisState, node, omitNodeLabels)
+						if err != nil {
+							klog.ErrorS(err, "Failed to check pre-allocatable pod for reservation", "pod", klog.KObj(pod), "node", nodeName,
+								"reservation", rName, "preAllocatable", klog.KObj(candidatePod))
+							continue
+						}
+						if matched {
+							preAllocatablePods = append(preAllocatablePods, candidatePod.DeepCopy())
+						}
+					}
+				}
+				if klog.V(6).Enabled() {
+					klog.InfoS("filter pre-allocatable pods", "reservation", rInfo.GetName(), "node", nodeName, "candidate", len(preAllocatableCandidatesOnNode[nodeName]), "filtered", len(preAllocatablePods))
+				}
+
+				if diagnosisState.ownerMatched > 0 {
+					if diagSlabIdx == slabSize {
+						diagSlab = new([slabSize]nodeDiagnosisState)
+						diagSlabIdx = 0
+					}
+					ds := &diagSlab[diagSlabIdx]
+					diagSlabIdx++
+					*ds = diagnosisState
+					localDiagnosis = append(localDiagnosis, ds)
+				}
+
+				if len(unmatched) == 0 && len(preAllocatablePods) == 0 {
+					continue
+				}
+
+				// The reservation specifies required to pre-allocation, but there is no pre-allocatable pods on the node.
+				if len(preAllocatablePods) == 0 && isPreAllocationRequired {
+					continue
+				}
+
+				if stateSlabIdx == slabSize {
+					stateSlab = new([slabSize]nodeReservationState)
+					stateSlabIdx = 0
+				}
+				nodeRState := &stateSlab[stateSlabIdx]
+				stateSlabIdx++
+				nodeRState.nodeName = nodeName
+				nodeRState.unmatched = unmatched
+				nodeRState.preAllocatablePods = preAllocatablePods
+
+				// LazyReservationRestore indicates whether to restore reserved resources for the scheduling pod lazily.
+				// If it is disabled, the reserved resources are ensured to restore in BeforePreFilter/PreFilter phase, where all
+				// nodes related to reservations will restore reserved resources and refresh node snapshots in the next cycle.
+				// If it is enabled, the reserved resources are delayed to restore in Filter phase when the pod does not specify
+				// any pod affinity/anti-affinity or topologySpreadConstraints, it can reduce resource restoration overhead
+				// especially when there are a large scale of reservations. However, it does not ensure the correctness of the
+				// existing pod affinities, so it is disabled by default.
+				if !pl.enableLazyReservationRestore {
+					_, status := restoreReservationResourcesForNode(ctx, cycleState, extender, pod, rInfo, nodeInfo, nodeRState, skipRestoreNodeInfo)
+					if !status.IsSuccess() {
+						return status.AsError()
+					}
+				} else if isNodePreRestoreRequired { // the pre restoration is required in the BeforePreFilter
+					if err := preRestoreReservationResourcesForNode(logger, extender, pod, rInfo, nodeInfo, nodeRState, skipRestoreNodeInfo); err != nil {
+						return err
+					}
+				}
+
+				localStates = append(localStates, nodeRState)
 			}
-		}
-		if klog.V(6).Enabled() {
-			klog.InfoS("filter pre-allocatable pods", "reservation", rInfo.GetName(), "node", nodeName, "candidate", len(preAllocatableCandidatesOnNode[nodeName]), "filtered", len(preAllocatablePods))
-		}
-
-		if diagnosisState.ownerMatched > 0 {
-			idx := atomic.AddInt32(&diagnosisIndex, 1)
-			allNodeDiagnosisStates[idx-1] = diagnosisState
+			chunkStates[chunkIdx] = localStates
+			chunkDiagnosis[chunkIdx] = localDiagnosis
+			return nil
 		}
 
-		if len(unmatched) == 0 && len(preAllocatablePods) == 0 {
-			return
-		}
-
-		// The reservation specifies required to pre-allocation, but there is no pre-allocatable pods on the node.
-		if len(preAllocatablePods) == 0 && isPreAllocationRequired {
-			return
-		}
-
-		nodeRState := &nodeReservationState{
-			nodeName:           nodeName,
-			matchedOrIgnored:   nil,
-			unmatched:          unmatched,
-			preAllocatablePods: preAllocatablePods,
-		}
-
-		// LazyReservationRestore indicates whether to restore reserved resources for the scheduling pod lazily.
-		// If it is disabled, the reserved resources are ensured to restore in BeforePreFilter/PreFilter phase, where all
-		// nodes related to reservations will restore reserved resources and refresh node snapshots in the next cycle.
-		// If it is enabled, the reserved resources are delayed to restore in Filter phase when the pod does not specify
-		// any pod affinity/anti-affinity or topologySpreadConstraints, it can reduce resource restoration overhead
-		// especially when there are a large scale of reservations. However, it does not ensure the correctness of the
-		// existing pod affinities, so it is disabled by default.
-		if !pl.enableLazyReservationRestore {
-			_, status = restoreReservationResourcesForNode(ctx, cycleState, extender, pod, rInfo, nodeInfo, nodeRState, skipRestoreNodeInfo)
-			if !status.IsSuccess() {
-				err = status.AsError()
-				errCh.SendErrorWithCancel(err, cancel)
-				return
+		if numChunks == 1 {
+			if err := processChunk(0, 0, n); err != nil {
+				klog.ErrorS(err, "Failed to find matched or unmatched reservations", "pod", klog.KObj(pod))
+				return nil, false, fwktype.AsStatus(err)
 			}
-		} else if isNodePreRestoreRequired { // the pre restoration is required in the BeforePreFilter
-			err = preRestoreReservationResourcesForNode(logger, extender, pod, rInfo, nodeInfo, nodeRState, skipRestoreNodeInfo)
-			if err != nil {
-				errCh.SendErrorWithCancel(err, cancel)
-				return
+		} else {
+			parallelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			errCh := parallelize.NewErrorChannel()
+			pl.handle.Parallelizer().Until(parallelCtx, numChunks, func(chunkIdx int) {
+				start := chunkIdx * chunkSize
+				end := start + chunkSize
+				if end > n {
+					end = n
+				}
+				if err := processChunk(chunkIdx, start, end); err != nil {
+					errCh.SendErrorWithCancel(err, cancel)
+				}
+			}, "transformNodesWithReservation")
+			if err := errCh.ReceiveError(); err != nil {
+				klog.ErrorS(err, "Failed to find matched or unmatched reservations", "pod", klog.KObj(pod))
+				return nil, false, fwktype.AsStatus(err)
 			}
-		}
-
-		if len(unmatched) > 0 || len(preAllocatablePods) > 0 {
-			index := atomic.AddInt32(&stateIndex, 1)
-			allNodeReservationStates[index-1] = nodeRState
 		}
 	}
-	pl.handle.Parallelizer().Until(parallelCtx, len(allNodes), processNode, "transformNodesWithReservation")
-	err = errCh.ReceiveError()
-	if err != nil {
-		klog.ErrorS(err, "Failed to find matched or unmatched reservations", "pod", klog.KObj(pod))
-		return nil, false, fwktype.AsStatus(err)
+
+	var totalStates, totalDiagnosis int
+	for i := range chunkStates {
+		totalStates += len(chunkStates[i])
+		totalDiagnosis += len(chunkDiagnosis[i])
 	}
 
-	allNodeReservationStates = allNodeReservationStates[:stateIndex]
-	allNodeDiagnosisStates = allNodeDiagnosisStates[:diagnosisIndex]
 	podRequestResources := framework.NewResource(podRequests)
 	state := &stateData{
 		schedulingStateData: schedulingStateData{
 			isPreAllocationRequired:  isPreAllocationRequired,
 			podRequests:              podRequests,
 			podRequestsResources:     podRequestResources,
-			preemptible:              map[string]corev1.ResourceList{},
-			preemptibleInRRs:         map[string]map[types.UID]corev1.ResourceList{},
-			nodeReservationStates:    map[string]*nodeReservationState{},
-			nodeReservationDiagnosis: map[string]*nodeDiagnosisState{},
+			nodeReservationStates:    make(map[string]*nodeReservationState, totalStates),
+			nodeReservationDiagnosis: make(map[string]*nodeDiagnosisState, totalDiagnosis),
 		},
 		rInfo: rInfo,
 	}
-	for index := range allNodeReservationStates {
-		v := allNodeReservationStates[index]
-		state.nodeReservationStates[v.nodeName] = v
+	state.preemptibleUnused.Store(true)
+	for _, states := range chunkStates {
+		for _, s := range states {
+			state.nodeReservationStates[s.nodeName] = s
+		}
 	}
-	for i := range allNodeDiagnosisStates {
-		v := allNodeDiagnosisStates[i]
-		state.nodeReservationDiagnosis[v.nodeName] = v
+	for _, diags := range chunkDiagnosis {
+		for _, d := range diags {
+			state.nodeReservationDiagnosis[d.nodeName] = d
+		}
 	}
 
-	return state, len(allNodeReservationStates) > 0, nil
+	return state, totalStates > 0, nil
 }
 
 func (pl *Plugin) listPreAllocatableCandidates(preAllocationMode schedulingv1alpha1.PreAllocationMode,
@@ -635,7 +724,7 @@ func (pl *Plugin) listPreAllocatableCandidates(preAllocationMode schedulingv1alp
 // checkReservationMatchedOrIgnored checks if the reservation is matched or can be ignored by the pod and
 // updates the node diagnosis states.
 func checkReservationMatchedOrIgnored(pod *corev1.Pod, rInfo *frameworkext.ReservationInfo, diagnosisState *nodeDiagnosisState, node *corev1.Node, podRequests corev1.ResourceList,
-	reservationAffinity *reservationutil.RequiredReservationAffinity, exactMatchReservationSpec *extension.ExactMatchReservationSpec, affinityReservationName string, isReservationIgnored bool) bool {
+	reservationAffinity *reservationutil.RequiredReservationAffinity, exactMatchReservationSpec *extension.ExactMatchReservationSpec, affinityReservationName string, isReservationIgnored, omitNodeLabels bool) bool {
 	// pod specifies reservation ignored
 	if isReservationIgnored {
 		diagnosisState.ignored++
@@ -667,8 +756,11 @@ func checkReservationMatchedOrIgnored(pod *corev1.Pod, rInfo *frameworkext.Reser
 			reservationutil.DoNotScheduleTaintsFilter); isTaintsUntolerated { // taints not tolerated
 			// TODO: support effect=PreferNoSchedule
 			diagnosisState.taintsUnmatched++
+			if diagnosisState.taintsUnmatchedReasons == nil {
+				diagnosisState.taintsUnmatchedReasons = map[string]int{}
+			}
 			diagnosisState.taintsUnmatchedReasons[getDiagnosisTaintKey(&firstUnmatchedTaint)]++
-		} else if !rInfo.MatchReservationAffinity(reservationAffinity, node) { // ReservationAffinity unmatched
+		} else if !rInfo.MatchReservationAffinityWithOptions(reservationAffinity, node, omitNodeLabels) { // ReservationAffinity unmatched
 			diagnosisState.affinityUnmatched++
 		} else if !extension.ExactMatchReservation(podRequests, rInfo.Allocatable, exactMatchReservationSpec) { // exactMatchSpec unmatched
 			diagnosisState.notExactMatched++
@@ -682,7 +774,7 @@ func checkReservationMatchedOrIgnored(pod *corev1.Pod, rInfo *frameworkext.Reser
 
 func checkPreAllocatableMatched(preAllocationMode schedulingv1alpha1.PreAllocationMode,
 	rInfo *frameworkext.ReservationInfo, candidatePod *corev1.Pod, diagnosisState *nodeDiagnosisState,
-	node *corev1.Node) (bool, error) {
+	node *corev1.Node, omitNodeLabels bool) (bool, error) {
 	// check if candidate pod matches the reservation, the matching logic must differ based on the pre-allocation mode:
 	//   - Default mode: OwnerMatchers (ObjectRef, Controller, Labels) check is placed here for performance reasons.
 	//   - Cluster mode: Pods are retrieved from a global cache that already contains sorted pre-allocatable candidates
@@ -722,10 +814,13 @@ func checkPreAllocatableMatched(preAllocationMode schedulingv1alpha1.PreAllocati
 	if firstUnmatchedTaint, isTaintsUntolerated := reservationAffinity.FindMatchingUntoleratedTaint(rInfo.GetTaints(),
 		reservationutil.DoNotScheduleTaintsFilter); isTaintsUntolerated { // taints not tolerated
 		diagnosisState.taintsUnmatched++
+		if diagnosisState.taintsUnmatchedReasons == nil {
+			diagnosisState.taintsUnmatchedReasons = map[string]int{}
+		}
 		diagnosisState.taintsUnmatchedReasons[getDiagnosisTaintKey(&firstUnmatchedTaint)]++
 		return false, nil
 	}
-	if !rInfo.MatchReservationAffinity(reservationAffinity, node) { // ReservationAffinity unmatched
+	if !rInfo.MatchReservationAffinityWithOptions(reservationAffinity, node, omitNodeLabels) { // ReservationAffinity unmatched
 		diagnosisState.affinityUnmatched++
 		return false, nil
 	}
@@ -735,6 +830,85 @@ func checkPreAllocatableMatched(preAllocationMode schedulingv1alpha1.PreAllocati
 	} // matched
 
 	return true, nil
+}
+
+// computeNodeChunking splits n nodes into batches so each worker accumulates
+// results in local slabs without per-node heap allocations or atomic contention.
+func computeNodeChunking(n int, lightweight bool) (chunkSize, numChunks int) {
+	if lightweight {
+		const minLightweightChunk = 64
+		if n <= minLightweightChunk {
+			return n, 1
+		}
+		chunkSize = minLightweightChunk
+		numChunks = (n + chunkSize - 1) / chunkSize
+		if numChunks > 64 {
+			numChunks = 64
+			chunkSize = (n + numChunks - 1) / numChunks
+		}
+		return chunkSize, numChunks
+	}
+	if n <= 4 {
+		return n, 1
+	}
+	const maxHeavyChunks = 32
+	chunkSize = (n + maxHeavyChunks - 1) / maxHeavyChunks
+	numChunks = (n + chunkSize - 1) / chunkSize
+	return chunkSize, numChunks
+}
+
+func accumulateReservationAllocated(matchedOrIgnored []*frameworkext.ReservationInfo) *framework.Resource {
+	var single *frameworkext.ReservationInfo
+	var rAllocated *framework.Resource
+	var fractional bool
+	for _, rInfo := range matchedOrIgnored {
+		if len(rInfo.Allocated) == 0 {
+			continue
+		}
+		if single == nil && rAllocated == nil {
+			single = rInfo
+			continue
+		}
+		if rInfo.HasFractionalAllocated() || (single != nil && single.HasFractionalAllocated()) {
+			fractional = true
+			break
+		}
+		if rAllocated == nil {
+			res, _, _ := single.GetAllocatedResource()
+			rAllocated = res.Clone()
+			single = nil
+		}
+		res, _, _ := rInfo.GetAllocatedResource()
+		rAllocated.MilliCPU += res.MilliCPU
+		rAllocated.Memory += res.Memory
+		rAllocated.EphemeralStorage += res.EphemeralStorage
+		rAllocated.AllowedPodNumber += res.AllowedPodNumber
+		if len(res.ScalarResources) > 0 {
+			if rAllocated.ScalarResources == nil {
+				rAllocated.ScalarResources = make(map[corev1.ResourceName]int64, len(res.ScalarResources))
+			}
+			for rName, rQuant := range res.ScalarResources {
+				rAllocated.ScalarResources[rName] += rQuant
+			}
+		}
+	}
+	if fractional {
+		total := corev1.ResourceList{}
+		for _, rInfo := range matchedOrIgnored {
+			if len(rInfo.Allocated) > 0 {
+				util.AddResourceList(total, rInfo.Allocated)
+			}
+		}
+		return framework.NewResource(total)
+	}
+	if rAllocated != nil {
+		return rAllocated
+	}
+	if single != nil {
+		res, _, _ := single.GetAllocatedResource()
+		return res
+	}
+	return dummyResource
 }
 
 func preRestoreReservationResourcesForNode(logger klog.Logger, extender frameworkext.FrameworkExtender, pod *corev1.Pod,
@@ -753,12 +927,7 @@ func preRestoreReservationResourcesForNode(logger klog.Logger, extender framewor
 		if ni, ok := nodeInfo.(*framework.NodeInfo); ok && ni.Requested != nil {
 			podRequested = ni.Requested.Clone()
 		}
-		rAllocated := corev1.ResourceList{}
-		for _, rInfo := range matchedOrIgnored {
-			util.AddResourceList(rAllocated, rInfo.Allocated)
-		}
-
-		nodeRState.rAllocated = framework.NewResource(rAllocated)
+		nodeRState.rAllocated = accumulateReservationAllocated(matchedOrIgnored)
 		nodeRState.podRequested = podRequested
 		nodeRState.preRestored = true // no more pre-restore in the same cycle
 		klog.V(5).InfoS("Skipping restore node info", "pod", klog.KObj(pod), "node", node.Name)
@@ -784,15 +953,12 @@ func preRestoreReservationResourcesForNode(logger klog.Logger, extender framewor
 		podRequested = ni.Requested.Clone()
 	}
 
-	rAllocated := corev1.ResourceList{}
 	for _, rInfo := range matchedOrIgnored {
 		if err := restoreMatchedReservation(nodeInfo, rInfo); err != nil {
 			klog.ErrorS(err, "Failed to restore matched reservations",
 				"pod", klog.KObj(pod), "node", node.Name, "reservation", rInfo.GetName())
 			return fmt.Errorf("restore matched reservation failed, err: %w", err)
 		}
-
-		util.AddResourceList(rAllocated, rInfo.Allocated)
 	}
 
 	for _, preAllocatablePod := range preAllocatable {
@@ -803,7 +969,7 @@ func preRestoreReservationResourcesForNode(logger klog.Logger, extender framewor
 		}
 	}
 
-	nodeRState.rAllocated = framework.NewResource(rAllocated)
+	nodeRState.rAllocated = accumulateReservationAllocated(matchedOrIgnored)
 	nodeRState.podRequested = podRequested
 	nodeRState.preRestored = true // no more pre-restore in the same cycle
 
@@ -857,8 +1023,8 @@ func restoreMatchedReservation(nodeInfo fwktype.NodeInfo, rInfo *frameworkext.Re
 
 	// Retain ports that are not used by other Pods. These ports need to be erased from NodeInfo.UsedPorts,
 	// otherwise it may cause Pod port conflicts
-	allocatablePorts := util.CloneHostPorts(rInfo.AllocatablePorts)
-	if len(allocatablePorts) > 0 {
+	if len(rInfo.AllocatablePorts) > 0 {
+		allocatablePorts := util.CloneHostPorts(rInfo.AllocatablePorts)
 		reservePod = reservePod.DeepCopy()
 		util.RemoveHostPorts(allocatablePorts, rInfo.AllocatedPorts)
 		util.ResetHostPorts(reservePod, allocatablePorts)

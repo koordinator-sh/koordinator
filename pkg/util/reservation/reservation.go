@@ -26,12 +26,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	quotav1 "k8s.io/apiserver/pkg/quota/v1"
 	resource "k8s.io/component-helpers/resource"
 	corev1helper "k8s.io/component-helpers/scheduling/corev1"
-	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
 	"k8s.io/kube-scheduler/framework"
 	"k8s.io/utils/ptr"
@@ -507,13 +508,262 @@ func MatchLabels(podLabels map[string]string, selector labels.Selector) bool {
 	return selector.Matches(labels.Set(podLabels))
 }
 
+// overlayLabels presents reservation labels overlaid on top of node labels
+// without allocating or copying either map.
+type overlayLabels struct {
+	overlay map[string]string
+	base    map[string]string
+}
+
+func (o *overlayLabels) Has(label string) bool {
+	if _, ok := o.overlay[label]; ok {
+		return true
+	}
+	_, ok := o.base[label]
+	return ok
+}
+
+func (o *overlayLabels) Get(label string) string {
+	if v, ok := o.overlay[label]; ok {
+		return v
+	}
+	return o.base[label]
+}
+
+func (o *overlayLabels) Lookup(label string) (string, bool) {
+	if v, ok := o.overlay[label]; ok {
+		return v, true
+	}
+	v, ok := o.base[label]
+	return v, ok
+}
+
+type nodeFieldRequirement struct {
+	key   string
+	value string
+	notIn bool
+}
+
+func (r nodeFieldRequirement) match(name string) bool {
+	var val string
+	if r.key == metav1.ObjectNameField {
+		val = name
+	}
+	if r.notIn {
+		return val != r.value
+	}
+	return val == r.value
+}
+
+type selectorTerm struct {
+	matchLabels labels.Selector
+	matchFields []nodeFieldRequirement
+}
+
+func (t *selectorTerm) match(lbls labels.Labels, name string) bool {
+	if t.matchLabels != nil && !t.matchLabels.Matches(lbls) {
+		return false
+	}
+	// Preserve k8s nodeaffinity semantics: MatchFields is only evaluated when name is non-empty.
+	if len(t.matchFields) > 0 && len(name) > 0 {
+		for _, req := range t.matchFields {
+			if !req.match(name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+var (
+	validSelectorOperators = []corev1.NodeSelectorOperator{
+		corev1.NodeSelectorOpIn,
+		corev1.NodeSelectorOpNotIn,
+		corev1.NodeSelectorOpExists,
+		corev1.NodeSelectorOpDoesNotExist,
+		corev1.NodeSelectorOpGt,
+		corev1.NodeSelectorOpLt,
+	}
+	validFieldSelectorOperators = []corev1.NodeSelectorOperator{
+		corev1.NodeSelectorOpIn,
+		corev1.NodeSelectorOpNotIn,
+	}
+)
+
+func parseNodeSelectorTerms(terms []corev1.NodeSelectorTerm, skipInvalid bool) ([]selectorTerm, error) {
+	parsed := make([]selectorTerm, 0, len(terms))
+	var allErrs []error
+	var rootPath *field.Path
+	getTermPath := func(i int) *field.Path {
+		if rootPath == nil {
+			rootPath = field.NewPath("nodeSelectorTerms")
+		}
+		return rootPath.Index(i)
+	}
+	for i := range terms {
+		term := &terms[i]
+		if len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
+			continue
+		}
+		var st selectorTerm
+		var termErrs []error
+		invalid := false
+
+		if len(term.MatchExpressions) > 0 {
+			sel := labels.NewSelector()
+			for j, expr := range term.MatchExpressions {
+				var op selection.Operator
+				switch expr.Operator {
+				case corev1.NodeSelectorOpIn:
+					op = selection.In
+				case corev1.NodeSelectorOpNotIn:
+					op = selection.NotIn
+				case corev1.NodeSelectorOpExists:
+					op = selection.Exists
+				case corev1.NodeSelectorOpDoesNotExist:
+					op = selection.DoesNotExist
+				case corev1.NodeSelectorOpGt:
+					op = selection.GreaterThan
+				case corev1.NodeSelectorOpLt:
+					op = selection.LessThan
+				default:
+					invalid = true
+					if !skipInvalid {
+						termErrs = append(termErrs, field.NotSupported(getTermPath(i).Child("matchExpressions").Index(j).Child("operator"), expr.Operator, validSelectorOperators))
+					}
+					continue
+				}
+				r, err := labels.NewRequirement(expr.Key, op, expr.Values)
+				if err != nil {
+					invalid = true
+					if !skipInvalid {
+						_, pathErr := labels.NewRequirement(expr.Key, op, expr.Values, field.WithPath(getTermPath(i).Child("matchExpressions").Index(j)))
+						termErrs = append(termErrs, pathErr)
+					}
+				} else {
+					sel = sel.Add(*r)
+				}
+			}
+			st.matchLabels = sel
+		}
+
+		if len(term.MatchFields) > 0 && (!invalid || !skipInvalid) {
+			reqs := make([]nodeFieldRequirement, 0, len(term.MatchFields))
+			for j, expr := range term.MatchFields {
+				switch expr.Operator {
+				case corev1.NodeSelectorOpIn:
+					if len(expr.Values) != 1 {
+						invalid = true
+						if !skipInvalid {
+							termErrs = append(termErrs, field.Invalid(getTermPath(i).Child("matchFields").Index(j).Child("values"), expr.Values, "must have one element"))
+						}
+					} else {
+						reqs = append(reqs, nodeFieldRequirement{key: expr.Key, value: expr.Values[0]})
+					}
+				case corev1.NodeSelectorOpNotIn:
+					if len(expr.Values) != 1 {
+						invalid = true
+						if !skipInvalid {
+							termErrs = append(termErrs, field.Invalid(getTermPath(i).Child("matchFields").Index(j).Child("values"), expr.Values, "must have one element"))
+						}
+					} else {
+						reqs = append(reqs, nodeFieldRequirement{key: expr.Key, value: expr.Values[0], notIn: true})
+					}
+				default:
+					invalid = true
+					if !skipInvalid {
+						termErrs = append(termErrs, field.NotSupported(getTermPath(i).Child("matchFields").Index(j).Child("operator"), expr.Operator, validFieldSelectorOperators))
+					}
+				}
+			}
+			st.matchFields = reqs
+		}
+
+		if invalid {
+			if skipInvalid {
+				continue
+			}
+			allErrs = append(allErrs, termErrs...)
+			continue
+		}
+		parsed = append(parsed, st)
+	}
+	if len(allErrs) > 0 {
+		return nil, utilerrors.Flatten(utilerrors.NewAggregate(allErrs))
+	}
+	return parsed, nil
+}
+
+// FastNodeAffinity evaluates a pod's required nodeSelector and nodeAffinity
+// without per-node fields.Set map allocations.
+type FastNodeAffinity struct {
+	nodeSelector    map[string]string
+	hasNodeAffinity bool
+	terms           []selectorTerm
+}
+
+// NewFastNodeAffinity parses a pod's NodeSelector and RequiredDuringSchedulingIgnoredDuringExecution
+// nodeAffinity. Returns nil when the pod specifies neither constraint.
+func NewFastNodeAffinity(pod *corev1.Pod) *FastNodeAffinity {
+	var nodeSelector map[string]string
+	if len(pod.Spec.NodeSelector) > 0 {
+		nodeSelector = pod.Spec.NodeSelector
+	}
+	var hasNodeAffinity bool
+	var terms []selectorTerm
+	if pod.Spec.Affinity != nil &&
+		pod.Spec.Affinity.NodeAffinity != nil &&
+		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
+		hasNodeAffinity = true
+		// Mirror k8s LazyErrorNodeSelector: skip terms that fail to parse.
+		terms, _ = parseNodeSelectorTerms(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms, true)
+	}
+	if nodeSelector == nil && !hasNodeAffinity {
+		return nil
+	}
+	return &FastNodeAffinity{
+		nodeSelector:    nodeSelector,
+		hasNodeAffinity: hasNodeAffinity,
+		terms:           terms,
+	}
+}
+
+// Match reports whether node satisfies both nodeSelector and required nodeAffinity.
+func (a *FastNodeAffinity) Match(node *corev1.Node) bool {
+	if a == nil {
+		return true
+	}
+	if node == nil {
+		return false
+	}
+	nodeLabels := node.Labels
+	for k, v := range a.nodeSelector {
+		if nv, ok := nodeLabels[k]; !ok || nv != v {
+			return false
+		}
+	}
+	if !a.hasNodeAffinity {
+		return true
+	}
+	if len(a.terms) == 0 {
+		return false
+	}
+	labelSet := labels.Set(nodeLabels)
+	for i := range a.terms {
+		if a.terms[i].match(labelSet, node.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 type RequiredReservationAffinity struct {
-	labelSelector labels.Selector
 	// rawSelector preserves the original ReservationSelector map so that callers
-	// (e.g. the reservation cache white-list index) can perform key-based lookup
-	// without re-parsing the pod annotation.
+	// (e.g. the reservation cache white-list index and zero-alloc matching) can
+	// evaluate exact key/value constraints without re-parsing the pod annotation.
 	rawSelector           map[string]string
-	nodeSelector          *nodeaffinity.NodeSelector
+	hasNodeSelector       bool
+	selectorTerms         []selectorTerm
 	tolerations           []corev1.Toleration
 	tolerateUnschedulable bool
 	name                  string
@@ -528,18 +778,15 @@ func GetRequiredReservationAffinity(pod *corev1.Pod) (*RequiredReservationAffini
 	if reservationAffinity == nil {
 		return nil, nil
 	}
-	var selector labels.Selector
 	var rawSelector map[string]string
 	if len(reservationAffinity.ReservationSelector) > 0 {
-		selector = labels.SelectorFromSet(reservationAffinity.ReservationSelector)
 		rawSelector = reservationAffinity.ReservationSelector
 	}
-	var affinity *nodeaffinity.NodeSelector
+	var hasNodeSelector bool
+	var selectorTerms []selectorTerm
 	if reservationAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
-		nodeSelector := &corev1.NodeSelector{
-			NodeSelectorTerms: reservationAffinity.RequiredDuringSchedulingIgnoredDuringExecution.ReservationSelectorTerms,
-		}
-		affinity, err = nodeaffinity.NewNodeSelector(nodeSelector)
+		hasNodeSelector = true
+		selectorTerms, err = parseNodeSelectorTerms(reservationAffinity.RequiredDuringSchedulingIgnoredDuringExecution.ReservationSelectorTerms, false)
 		if err != nil {
 			return nil, err
 		}
@@ -552,9 +799,9 @@ func GetRequiredReservationAffinity(pod *corev1.Pod) (*RequiredReservationAffini
 		}, false)
 	}
 	return &RequiredReservationAffinity{
-		labelSelector:         selector,
 		rawSelector:           rawSelector,
-		nodeSelector:          affinity,
+		hasNodeSelector:       hasNodeSelector,
+		selectorTerms:         selectorTerms,
 		tolerations:           reservationAffinity.Tolerations,
 		tolerateUnschedulable: podToleratesUnschedulable,
 		name:                  reservationAffinity.Name,
@@ -603,15 +850,59 @@ func (s *RequiredReservationAffinity) MatchAffinity(node *corev1.Node) bool {
 	if s == nil {
 		return true
 	}
-	if s.labelSelector != nil {
-		if !s.labelSelector.Matches(labels.Set(node.Labels)) {
-			return false
+	if node == nil {
+		return len(s.rawSelector) == 0 && !s.hasNodeSelector
+	}
+	return s.MatchOverlay(node.Labels, nil, node.Name)
+}
+
+// MatchOverlay evaluates the reservation affinity against reservation labels overlaid
+// on optional node labels (where overlay takes precedence) and the reservation name,
+// avoiding map merges and temporary corev1.Node allocations.
+func (s *RequiredReservationAffinity) MatchOverlay(overlay, base map[string]string, name string) bool {
+	if s == nil {
+		return true
+	}
+	if len(s.rawSelector) > 0 {
+		if len(base) == 0 {
+			for k, v := range s.rawSelector {
+				if rv, ok := overlay[k]; !ok || rv != v {
+					return false
+				}
+			}
+		} else {
+			for k, v := range s.rawSelector {
+				if rv, ok := overlay[k]; ok {
+					if rv != v {
+						return false
+					}
+				} else if nv, ok := base[k]; !ok || nv != v {
+					return false
+				}
+			}
 		}
 	}
-	if s.nodeSelector != nil {
-		return s.nodeSelector.Match(node)
+	if !s.hasNodeSelector {
+		return true
 	}
-	return true
+	if len(s.selectorTerms) == 0 {
+		return false
+	}
+	var lbls labels.Labels
+	switch {
+	case len(base) == 0:
+		lbls = labels.Set(overlay)
+	case len(overlay) == 0:
+		lbls = labels.Set(base)
+	default:
+		lbls = &overlayLabels{overlay: overlay, base: base}
+	}
+	for i := range s.selectorTerms {
+		if s.selectorTerms[i].match(lbls, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // FindMatchingUntoleratedTaint checks if the reservation tolerations tolerates all the filtered reservation taints.
