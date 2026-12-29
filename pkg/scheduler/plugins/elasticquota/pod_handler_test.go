@@ -229,3 +229,37 @@ func TestPlugin_OnPodDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestPlugin_OnPodUpdate_UnexpectedObject(t *testing.T) {
+	pod := makePod2("pod1", MakeResourceList().CPU(1).Mem(2).Obj())
+	pod.Labels[extension.LabelQuotaName] = "test1"
+	updated := pod.DeepCopy()
+	updated.ResourceVersion = "2"
+	updated.Labels[extension.LabelQuotaName] = "test2"
+
+	tests := []struct {
+		name   string
+		oldObj interface{}
+		newObj interface{}
+	}{
+		{name: "unexpected new object", oldObj: pod, newObj: &v1.Node{}},
+		{name: "unexpected old object", oldObj: &v1.Node{}, newObj: updated},
+		{name: "nil objects"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := newQuotaStartupPlugin(t)
+			plugin.OnQuotaAdd(CreateQuota2("test1", extension.RootQuotaName, 10, 40, 10, 40, 1, 1, false, ""))
+			plugin.OnQuotaAdd(CreateQuota2("test2", extension.RootQuotaName, 10, 40, 10, 40, 1, 1, false, ""))
+			plugin.OnPodAdd(pod)
+
+			assert.NotPanics(t, func() { plugin.OnPodUpdate(tt.oldObj, tt.newObj) })
+			assert.Len(t, plugin.groupQuotaManager.GetQuotaInfoByName("test1").GetPodCache(), 1)
+			assert.Empty(t, plugin.groupQuotaManager.GetQuotaInfoByName("test2").GetPodCache())
+
+			plugin.OnPodUpdate(pod, updated)
+			assert.Empty(t, plugin.groupQuotaManager.GetQuotaInfoByName("test1").GetPodCache())
+			assert.Len(t, plugin.groupQuotaManager.GetQuotaInfoByName("test2").GetPodCache(), 1)
+		})
+	}
+}

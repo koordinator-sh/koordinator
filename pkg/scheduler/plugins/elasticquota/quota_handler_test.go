@@ -356,3 +356,28 @@ func TestPlugin_ReplaceQuotas(t *testing.T) {
 	runtime = plugin.groupQuotaManager.RefreshRuntime("test2")
 	assert.Equal(t, createResourceList(0, 0), runtime)
 }
+
+func TestPlugin_OnQuotaUpdate_UnexpectedObject(t *testing.T) {
+	quota := CreateQuota2("test1", extension.RootQuotaName, 100, 200, 40, 80, 1, 1, false, "")
+	plugin := newQuotaStartupPlugin(t)
+	plugin.OnQuotaAdd(quota)
+
+	for _, obj := range []interface{}{nil, &corev1.Pod{}} {
+		assert.NotPanics(t, func() { plugin.OnQuotaUpdate(quota, obj) })
+		assert.True(t, quotav1.Equals(quota.Spec.Max, plugin.groupQuotaManager.GetQuotaInfoByName("test1").CalculateInfo.Max))
+	}
+}
+
+func TestPlugin_ReplaceQuotas_UnexpectedObject(t *testing.T) {
+	plugin := newQuotaStartupPlugin(t)
+	quotas := []interface{}{
+		CreateQuota2("test1", extension.RootQuotaName, 100, 200, 40, 80, 1, 1, false, ""),
+		&corev1.Pod{},
+		nil,
+		CreateQuota2("test2", extension.RootQuotaName, 200, 400, 80, 160, 1, 1, false, ""),
+	}
+
+	assert.NotPanics(t, func() { assert.NoError(t, plugin.ReplaceQuotas(quotas)) })
+	assert.NotNil(t, plugin.groupQuotaManager.GetQuotaInfoByName("test1"))
+	assert.NotNil(t, plugin.groupQuotaManager.GetQuotaInfoByName("test2"))
+}
