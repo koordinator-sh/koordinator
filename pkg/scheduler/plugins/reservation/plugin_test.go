@@ -59,6 +59,7 @@ import (
 	schedulingv1alpha1 "github.com/koordinator-sh/koordinator/apis/scheduling/v1alpha1"
 	koordclientset "github.com/koordinator-sh/koordinator/pkg/client/clientset/versioned"
 	koordfake "github.com/koordinator-sh/koordinator/pkg/client/clientset/versioned/fake"
+	clientschedulingv1alpha1 "github.com/koordinator-sh/koordinator/pkg/client/clientset/versioned/typed/scheduling/v1alpha1"
 	koordinatorinformers "github.com/koordinator-sh/koordinator/pkg/client/informers/externalversions"
 	"github.com/koordinator-sh/koordinator/pkg/scheduler/apis/config"
 	v1 "github.com/koordinator-sh/koordinator/pkg/scheduler/apis/config/v1"
@@ -4928,6 +4929,144 @@ func TestBind(t *testing.T) {
 			}
 		})
 	}
+}
+
+type ctxCapturingSchedulingClient struct {
+	clientschedulingv1alpha1.SchedulingV1alpha1Interface
+	reservations clientschedulingv1alpha1.ReservationInterface
+}
+
+func (c *ctxCapturingSchedulingClient) Reservations() clientschedulingv1alpha1.ReservationInterface {
+	return c.reservations
+}
+
+type ctxCapturingReservations struct {
+	clientschedulingv1alpha1.ReservationInterface
+	onUpdateStatus func(ctx context.Context, r *schedulingv1alpha1.Reservation, opts metav1.UpdateOptions) (*schedulingv1alpha1.Reservation, error)
+}
+
+func (r *ctxCapturingReservations) UpdateStatus(ctx context.Context, res *schedulingv1alpha1.Reservation, opts metav1.UpdateOptions) (*schedulingv1alpha1.Reservation, error) {
+	return r.onUpdateStatus(ctx, res, opts)
+}
+
+func TestBindContextPropagation(t *testing.T) {
+	testNodeName := "test-node-0"
+	newReservation := func() *schedulingv1alpha1.Reservation {
+		return &schedulingv1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:  uuid.NewUUID(),
+				Name: "reserve-pod-0",
+			},
+			Spec: schedulingv1alpha1.ReservationSpec{
+				Template: &corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "reserve-pod-0",
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "test-container"}},
+					},
+				},
+			},
+		}
+	}
+
+	setup := func(t *testing.T) (*Plugin, *corev1.Pod, clientschedulingv1alpha1.SchedulingV1alpha1Interface) {
+		suit := newPluginTestSuit(t)
+		res := newReservation()
+		client := suit.extenderFactory.KoordinatorClientSet()
+		_, err := client.SchedulingV1alpha1().Reservations().Create(context.Background(), res, metav1.CreateOptions{})
+		assert.NoError(t, err)
+		p, err := suit.pluginFactory()
+		assert.NoError(t, err)
+		suit.start(t)
+		return p.(*Plugin), reservationutil.NewReservePod(res), client.SchedulingV1alpha1()
+	}
+
+	t.Run("propagates ctx to UpdateStatus", func(t *testing.T) {
+		pl, reservePod, baseClient := setup(t)
+		type ctxKey struct{}
+		ctx := context.WithValue(context.Background(), ctxKey{}, "bind-ctx")
+
+		var gotCtx context.Context
+		pl.client = &ctxCapturingSchedulingClient{
+			SchedulingV1alpha1Interface: baseClient,
+			reservations: &ctxCapturingReservations{
+				ReservationInterface: baseClient.Reservations(),
+				onUpdateStatus: func(c context.Context, r *schedulingv1alpha1.Reservation, opts metav1.UpdateOptions) (*schedulingv1alpha1.Reservation, error) {
+					gotCtx = c
+					return baseClient.Reservations().UpdateStatus(c, r, opts)
+				},
+			},
+		}
+
+		status := pl.Bind(ctx, nil, reservePod, testNodeName)
+		assert.True(t, status.IsSuccess())
+		assert.Equal(t, "bind-ctx", gotCtx.Value(ctxKey{}))
+	})
+
+	t.Run("returns immediately when ctx is already canceled", func(t *testing.T) {
+		pl, reservePod, baseClient := setup(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		calls := 0
+		pl.client = &ctxCapturingSchedulingClient{
+			SchedulingV1alpha1Interface: baseClient,
+			reservations: &ctxCapturingReservations{
+				ReservationInterface: baseClient.Reservations(),
+				onUpdateStatus: func(c context.Context, r *schedulingv1alpha1.Reservation, opts metav1.UpdateOptions) (*schedulingv1alpha1.Reservation, error) {
+					calls++
+					return baseClient.Reservations().UpdateStatus(c, r, opts)
+				},
+			},
+		}
+
+		status := pl.Bind(ctx, nil, reservePod, testNodeName)
+		assert.ErrorIs(t, status.AsError(), context.Canceled)
+		assert.Equal(t, 0, calls)
+	})
+
+	t.Run("stops retrying on conflict when ctx is canceled", func(t *testing.T) {
+		pl, reservePod, baseClient := setup(t)
+		ctx, cancel := context.WithCancel(context.Background())
+
+		calls := 0
+		pl.client = &ctxCapturingSchedulingClient{
+			SchedulingV1alpha1Interface: baseClient,
+			reservations: &ctxCapturingReservations{
+				ReservationInterface: baseClient.Reservations(),
+				onUpdateStatus: func(c context.Context, r *schedulingv1alpha1.Reservation, opts metav1.UpdateOptions) (*schedulingv1alpha1.Reservation, error) {
+					calls++
+					cancel()
+					return nil, apierrors.NewConflict(schedulingv1alpha1.Resource("reservations"), r.Name, errors.New("conflict"))
+				},
+			},
+		}
+
+		status := pl.Bind(ctx, nil, reservePod, testNodeName)
+		assert.ErrorIs(t, status.AsError(), context.Canceled)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("returns conflict error after retries exhausted", func(t *testing.T) {
+		pl, reservePod, baseClient := setup(t)
+		calls := 0
+		conflictErr := apierrors.NewConflict(schedulingv1alpha1.Resource("reservations"), "reserve-pod-0", errors.New("conflict"))
+		pl.client = &ctxCapturingSchedulingClient{
+			SchedulingV1alpha1Interface: baseClient,
+			reservations: &ctxCapturingReservations{
+				ReservationInterface: baseClient.Reservations(),
+				onUpdateStatus: func(c context.Context, r *schedulingv1alpha1.Reservation, opts metav1.UpdateOptions) (*schedulingv1alpha1.Reservation, error) {
+					calls++
+					return nil, conflictErr
+				},
+			},
+		}
+
+		status := pl.Bind(context.Background(), nil, reservePod, testNodeName)
+		assert.True(t, apierrors.IsConflict(status.AsError()))
+		assert.Equal(t, 4, calls)
+	})
 }
 
 func testGetReservePod(pod *corev1.Pod) *corev1.Pod {
