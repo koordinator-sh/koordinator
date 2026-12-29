@@ -158,8 +158,8 @@ func (gqm *GroupQuotaManager) GetClusterTotalResource() v1.ResourceList {
 }
 
 func (gqm *GroupQuotaManager) SetTotalResourceForTree(total v1.ResourceList) v1.ResourceList {
-	gqm.hierarchyUpdateLock.RLock()
-	defer gqm.hierarchyUpdateLock.RUnlock()
+	gqm.hierarchyUpdateLock.Lock()
+	defer gqm.hierarchyUpdateLock.Unlock()
 
 	delta := quotav1.Subtract(total, gqm.totalResource)
 	if !quotav1.IsZero(delta) {

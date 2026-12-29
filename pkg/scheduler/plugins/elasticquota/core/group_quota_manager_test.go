@@ -1115,6 +1115,24 @@ func TestGroupQuotaManager_UpdateQuotaParentName(t *testing.T) {
 	assert.Equal(t, createResourceList(80, 140*GigaByte), quotaInfo.CalculateInfo.Runtime)
 }
 
+func TestGroupQuotaManager_SetTotalResourceForTreeConcurrentRead(t *testing.T) {
+	gqm := NewGroupQuotaManagerForTest()
+	initial := createResourceList(64, 128*GigaByte)
+	updated := createResourceList(96, 160*GigaByte)
+	gqm.SetTotalResourceForTree(initial)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gqm.SetTotalResourceForTree(updated)
+	}()
+	got := gqm.GetClusterTotalResource()
+	<-done
+
+	assert.True(t, quotav1.Equals(got, initial) || quotav1.Equals(got, updated))
+	assert.Equal(t, updated, gqm.GetClusterTotalResource())
+}
+
 func TestGroupQuotaManager_UpdateClusterTotalResource(t *testing.T) {
 	gqm := NewGroupQuotaManagerForTest()
 
