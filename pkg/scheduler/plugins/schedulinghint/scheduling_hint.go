@@ -40,6 +40,7 @@ const (
 
 var (
 	_ fwktype.PreFilterPlugin                = &Plugin{}
+	_ fwktype.SignPlugin                     = &Plugin{}
 	_ frameworkext.PreFilterTransformer      = &Plugin{}
 	_ frameworkext.PreferNodesPluginProvider = &Plugin{}
 	_ frameworkext.PreferNodesPlugin         = &Plugin{}
@@ -70,6 +71,22 @@ func New(_ context.Context, args runtime.Object, handle fwktype.Handle) (fwktype
 
 func (p *Plugin) Name() string {
 	return Name
+}
+
+// SignPod opts out of opportunistic batching when the pod carries a scheduling
+// hint annotation (or fails to parse one). On the ScheduleOne path where
+// SignPod runs, BeforePreFilter is the only writer of SchedulingHintStateData;
+// pods without a hint annotation leave hint state nil and share no-op behavior
+// across SchedulingHint, DeviceShare, NodeNUMAResource, and Reservation.
+func (p *Plugin) SignPod(_ context.Context, pod *corev1.Pod) ([]fwktype.SignFragment, *fwktype.Status) {
+	hint, err := extension.GetSchedulingHint(pod)
+	if err != nil {
+		return nil, fwktype.AsStatus(err)
+	}
+	if hint != nil {
+		return nil, fwktype.NewStatus(fwktype.Unschedulable, "pod has scheduling hint")
+	}
+	return nil, nil
 }
 
 func (p *Plugin) PreFilter(ctx context.Context, state fwktype.CycleState, pod *corev1.Pod, nodes []fwktype.NodeInfo) (*fwktype.PreFilterResult, *fwktype.Status) {
