@@ -51,7 +51,10 @@ type nodeDevice struct {
 	deviceUsed    map[schedulingv1alpha1.DeviceType]deviceResources
 	vfAllocations map[schedulingv1alpha1.DeviceType]*VFAllocation
 	allocateSet   map[schedulingv1alpha1.DeviceType]map[types.NamespacedName]deviceResources
-	deviceInfos   map[schedulingv1alpha1.DeviceType][]*schedulingv1alpha1.DeviceInfo
+	// allocateSetVFs holds the VFs of each allocateSet entry, which allocateSet does not keep, so
+	// copyPodAllocations can return them and a rollback from that snapshot releases them.
+	allocateSetVFs map[schedulingv1alpha1.DeviceType]map[types.NamespacedName]*VFAllocation
+	deviceInfos    map[schedulingv1alpha1.DeviceType][]*schedulingv1alpha1.DeviceInfo
 
 	numaTopology               *NUMATopology
 	secondaryDeviceWellPlanned bool
@@ -173,9 +176,10 @@ func (n *nodeDevice) canApplyAll(deviceAllocations apiext.DeviceAllocations, pod
 	return true
 }
 
-// copyPodAllocations returns the DeviceAllocations recorded in allocateSet for pod. The
-// caller must hold n.lock.RLock or n.lock.Lock. The returned allocations are a snapshot
-// safe to hold beyond the lock; the underlying resource maps are shallow-copied.
+// copyPodAllocations returns the DeviceAllocations recorded in allocateSet for pod, with the
+// VFs recorded in allocateSetVFs. The caller must hold n.lock.RLock or n.lock.Lock. The returned
+// allocations are a snapshot safe to hold beyond the lock; the underlying resource maps are
+// shallow-copied.
 func (n *nodeDevice) copyPodAllocations(pod *corev1.Pod) apiext.DeviceAllocations {
 	podNamespacedName := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
 	var result apiext.DeviceAllocations
@@ -187,12 +191,20 @@ func (n *nodeDevice) copyPodAllocations(pod *corev1.Pod) apiext.DeviceAllocation
 		if result == nil {
 			result = apiext.DeviceAllocations{}
 		}
+		podVFs := n.allocateSetVFs[deviceType][podNamespacedName]
 		list := make([]*apiext.DeviceAllocation, 0, len(res))
 		for minor, resources := range res {
-			list = append(list, &apiext.DeviceAllocation{
+			allocation := &apiext.DeviceAllocation{
 				Minor:     int32(minor),
 				Resources: resources.DeepCopy(),
-			})
+			}
+			if podVFs != nil && podVFs.allocatedVFs[minor].Len() > 0 {
+				allocation.Extension = &apiext.DeviceAllocationExtension{}
+				for _, busID := range podVFs.allocatedVFs[minor].List() {
+					allocation.Extension.VirtualFunctions = append(allocation.Extension.VirtualFunctions, apiext.VirtualFunction{BusID: busID})
+				}
+			}
+			list = append(list, allocation)
 		}
 		result[deviceType] = list
 	}
@@ -304,6 +316,21 @@ func (n *nodeDevice) updateAllocateSet(deviceType schedulingv1alpha1.DeviceType,
 		n.allocateSet[deviceType][podNamespacedName] = resources
 	} else {
 		delete(n.allocateSet[deviceType], podNamespacedName)
+	}
+
+	if vfs := getVFAllocations(allocations); add && vfs != nil {
+		if n.allocateSetVFs == nil {
+			n.allocateSetVFs = make(map[schedulingv1alpha1.DeviceType]map[types.NamespacedName]*VFAllocation)
+		}
+		if n.allocateSetVFs[deviceType] == nil {
+			n.allocateSetVFs[deviceType] = make(map[types.NamespacedName]*VFAllocation)
+		}
+		n.allocateSetVFs[deviceType][podNamespacedName] = vfs
+	} else {
+		delete(n.allocateSetVFs[deviceType], podNamespacedName)
+		if len(n.allocateSetVFs[deviceType]) == 0 {
+			delete(n.allocateSetVFs, deviceType)
+		}
 	}
 }
 

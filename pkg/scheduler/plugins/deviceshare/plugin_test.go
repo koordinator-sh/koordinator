@@ -451,6 +451,38 @@ func Test_Plugin_Reserve_SameNameRecreation_NoStaleMarker(t *testing.T) {
 		"UID2's allocation must become visible after the slot frees")
 }
 
+// Test_Plugin_Reserve_VFReleasedOnDeleteAndUnreserve covers the RDMA VFs Reserve writes for an
+// assumed pod: they must be released by the pod's delete (rolled back from the assumed snapshot)
+// as well as by Unreserve, and only the released pod's VFs may be freed.
+func Test_Plugin_Reserve_VFReleasedOnDeleteAndUnreserve(t *testing.T) {
+	suit := newPluginTestSuit(t, []*corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}})
+	p, err := suit.proxyNew(context.TODO(), getDefaultArgs(), suit.Framework)
+	assert.NoError(t, err)
+	pl := p.(*Plugin)
+	cache := pl.nodeDeviceCache
+	nd := cache.getNodeDevice("node-1", true)
+
+	reserve := func(uid, busID string) (*corev1.Pod, *framework.CycleState) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Namespace: "default", Name: uid}}
+		cs := framework.NewCycleState()
+		cs.Write(stateKey, &preFilterState{skip: false, allocationResult: rdmaVFAllocations(map[int32][]string{1: {busID}})})
+		assert.True(t, pl.Reserve(context.TODO(), cs, pod, "node-1").IsSuccess())
+		_, ok := assumedEntry(cache, pod.UID)
+		assert.True(t, ok)
+		return pod, cs
+	}
+
+	podA, _ := reserve("pod-a", "0000:c8:00.1")
+	podB, csB := reserve("pod-b", "0000:c8:00.2")
+	assert.Equal(t, map[int][]string{1: {"0000:c8:00.1", "0000:c8:00.2"}}, allocatedVFs(nd))
+
+	cache.OnPodDelete(podA)
+	assert.Equal(t, map[int][]string{1: {"0000:c8:00.2"}}, allocatedVFs(nd), "deleting pod A must release only its VF")
+
+	pl.Unreserve(context.TODO(), csB, podB, "node-1")
+	assert.Empty(t, allocatedVFs(nd), "Unreserve must release pod B's VF")
+}
+
 // Test_Plugin_Reserve_SameNameRecreation_PartialCollision_NoStaleMarker pins @ZiMengSheng review
 // item 1 (both rounds): a recreated pod that requests a superset of device types ({gpu, rdma})
 // where only the gpu slot is still held by the previous pod must (a) NOT get a marker, and (b)
