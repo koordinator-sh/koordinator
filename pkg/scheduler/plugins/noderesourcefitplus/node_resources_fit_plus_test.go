@@ -325,6 +325,29 @@ func (f *testSharedLister) Get(nodeName string) (fwktype.NodeInfo, error) {
 	return f.nodeInfoMap[nodeName], nil
 }
 
+func Test_calculatePodResourceRequest_WithOverhead(t *testing.T) {
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+			Overhead: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("250m"),
+				corev1.ResourceMemory: resource.MustParse("120Mi"),
+			},
+		},
+	}
+	assert.Equal(t, int64(2250), calculatePodResourceRequest(pod, corev1.ResourceCPU))
+	assert.Equal(t, int64(1144*1024*1024), calculatePodResourceRequest(pod, corev1.ResourceMemory))
+}
+
 func Test_calculatePodResourceRequest_WithSidecar(t *testing.T) {
 	tests := []struct {
 		name     string

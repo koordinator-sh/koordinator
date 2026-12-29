@@ -18,7 +18,6 @@ package noderesourcesfitplus
 
 import (
 	v1 "k8s.io/api/core/v1"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-helpers/resource"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -134,8 +133,8 @@ func calculateResourceAllocatableRequest(nodeInfo fwktype.NodeInfo, pod *v1.Pod,
 	return 0, 0
 }
 
-// calculatePodResourceRequest returns the total non-zero requests. If Overhead is defined for the pod and the
-// PodOverhead feature is enabled, the Overhead is added to the result.
+// calculatePodResourceRequest returns the total non-zero requests. If Overhead is defined for the pod,
+// the Overhead is added to the result.
 // It follows the KEP-753 sidecar container resource calculation:
 // podResourceRequest = max(sum(Containers) + sum(SidecarInitContainers), max(Regular_InitContainer + preceding_sidecars)) + overHead
 func calculatePodResourceRequest(pod *v1.Pod, resource v1.ResourceName) int64 {
@@ -162,8 +161,10 @@ func calculatePodResourceRequest(pod *v1.Pod, resource v1.ResourceName) int64 {
 	}
 
 	// If Overhead is being utilized, add to the total requests for the pod
-	if pod.Spec.Overhead != nil && utilfeature.DefaultFeatureGate.Enabled("PodOverhead") {
-		if quantity, found := pod.Spec.Overhead[resource]; found {
+	if quantity, found := pod.Spec.Overhead[resource]; found {
+		if resource == v1.ResourceCPU {
+			podRequest += quantity.MilliValue()
+		} else {
 			podRequest += quantity.Value()
 		}
 	}
