@@ -48,7 +48,7 @@ type ClusterColocationProfileSpec struct {
 	// Options are LSE/LSR/LS/BE/SYSTEM.
 	// +kubebuilder:validation:Enum=LSE;LSR;LS;BE;SYSTEM
 	// +optional
-	QoSClass string `json:"qosClass"`
+	QoSClass string `json:"qosClass,omitempty"`
 
 	// If specified, the priorityClassName and the priority value defined in PriorityClass
 	// will be injected into the Pod.
