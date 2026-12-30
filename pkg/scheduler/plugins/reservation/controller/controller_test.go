@@ -1191,6 +1191,50 @@ func TestControllerStart(t *testing.T) {
 	assert.Len(t, podsOnReservation, 1, "expected test pod to be indexed by reservation UID")
 }
 
+// TestControllerStart_WaitForPodHandler verifies that Start() does not launch the workers until the pod handler
+// has consumed the initial list, even if the pod informer has been synced beforehand.
+func TestControllerStart_WaitForPodHandler(t *testing.T) {
+	frameworkexthelper.ResetRegistrations()
+	defer frameworkexthelper.ResetRegistrations()
+
+	fakeClientSet := kubefake.NewSimpleClientset(podWithReservation("p1", "pod1", "default", "test-node", "r1", "uid-1"))
+	fakeKoordClientSet := koordfake.NewSimpleClientset()
+	sharedInformerFactory := informers.NewSharedInformerFactory(fakeClientSet, 0)
+	koordSharedInformerFactory := koordinformers.NewSharedInformerFactory(fakeKoordClientSet, 0)
+
+	controller := New(sharedInformerFactory, koordSharedInformerFactory, fakeClientSet, fakeKoordClientSet,
+		&config.ReservationArgs{DisableGarbageCollection: true})
+	controller.numWorker = 0
+	controller.resyncInterval = 0
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	sharedInformerFactory.Core().V1().Pods().Informer()
+	sharedInformerFactory.Start(stopCh)
+	sharedInformerFactory.WaitForCacheSync(stopCh)
+
+	// Block the pod handler before it updates the index.
+	controller.lock.Lock()
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		controller.Start()
+	}()
+	select {
+	case <-started:
+		t.Error("Start() returned before the pod handler consumed the initial list")
+	case <-time.After(time.Second):
+	}
+	controller.lock.Unlock()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start() did not return after the pod handler consumed the initial list")
+	}
+	assert.Len(t, controller.getPodsOnReservation("uid-1"), 1)
+}
+
 // TestProcessNextWorkItem covers the queue machinery directly. It used to be
 // exercised only as a side effect of worker goroutines that the tests above
 // started and never stopped, which is precisely the coupling those tests now

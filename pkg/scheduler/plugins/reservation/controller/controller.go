@@ -149,11 +149,15 @@ func (c *Controller) Start() {
 	})
 
 	podInformer := c.sharedInformerFactory.Core().V1().Pods().Informer()
-	frameworkexthelper.ForceSyncFromInformer(context.Background().Done(), c.sharedInformerFactory, podInformer, &cache.ResourceEventHandlerFuncs{
+	podRegistration, err := frameworkexthelper.ForceSyncFromInformer(context.Background().Done(), c.sharedInformerFactory, podInformer, &cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.onPodAdd,
 		UpdateFunc: c.onPodUpdate,
 		DeleteFunc: c.onPodDelete,
 	})
+	if err != nil {
+		klog.ErrorS(err, "failed to register pod event handler, abort starting reservation controller")
+		return
+	}
 
 	reservationInformer := c.koordSharedInformerFactory.Scheduling().V1alpha1().Reservations().Informer()
 	reservationInformer.AddEventHandler(&cache.ResourceEventHandlerFuncs{
@@ -167,6 +171,9 @@ func (c *Controller) Start() {
 	c.koordSharedInformerFactory.Start(done)
 	c.sharedInformerFactory.WaitForCacheSync(done)
 	c.koordSharedInformerFactory.WaitForCacheSync(done)
+	// The informer cache can be synced before the handler has built the pod index. Syncing a reservation with an
+	// incomplete index drops its current owners and may mark it as Succeeded.
+	cache.WaitForCacheSync(done, podRegistration.HasSynced)
 
 	for i := 0; i < c.numWorker; i++ {
 		go c.worker()
