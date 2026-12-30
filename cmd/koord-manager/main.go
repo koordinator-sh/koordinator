@@ -99,6 +99,10 @@ func main() {
 	ctrl.SetLogger(klogr.New())
 	features.SetDefaultFeatureGates()
 	podvalidating.SetupBindingAdmission()
+	if err := podvalidating.SetupDeviceAllocatedAdmission(); err != nil {
+		setupLog.Error(err, "invalid device-allocated admission configuration")
+		os.Exit(1)
+	}
 
 	if enablePprof {
 		go func() {
