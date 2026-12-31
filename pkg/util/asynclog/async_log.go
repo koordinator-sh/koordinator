@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 
 	"github.com/spf13/pflag"
+	logsapi "k8s.io/component-base/logs/api/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -50,6 +51,15 @@ func EnableAsyncIfNeed() bool {
 		}
 	})
 	return *enableAsync
+}
+
+// LoggingOptions overrides component-base's stderr stream because its logger
+// bypasses klog.SetOutput. It returns nil unless EnableAsyncIfNeed enabled logging.
+func LoggingOptions() *logsapi.LoggingOptions {
+	if globalOutput == nil {
+		return nil
+	}
+	return &logsapi.LoggingOptions{ErrorStream: globalOutput, InfoStream: os.Stdout}
 }
 
 func FlushAndExit() {
