@@ -196,55 +196,21 @@ func (pl *CustomPriority) processEvictions(ctx context.Context, priorityNodes ma
 	}
 
 	// Process evictions respecting the configured mode
+	evict := pl.evictFromPriorityToTargets
 	if pl.args.Mode == deschedulerconfig.CustomPriorityEvictModeDrainNode {
-		for i := 0; i < len(sortedPriorities)-1; i++ {
-			sourcePriority := sortedPriorities[i]
-			targetPriorities := sortedPriorities[i+1:]
+		evict = pl.evictByDrainingNodes
+	}
 
-			sourceNodes := priorityNodes[sourcePriority]
-			if len(sourceNodes) == 0 {
-				continue
-			}
+	for i := 0; i < len(sortedPriorities)-1; i++ {
+		sourcePriority := sortedPriorities[i]
 
-			var allTargetNodes []*corev1.Node
-			for _, targetPriority := range targetPriorities {
-				if nodes, exists := priorityNodes[targetPriority]; exists {
-					allTargetNodes = append(allTargetNodes, nodes...)
-				}
-			}
-			if len(allTargetNodes) == 0 {
-				continue
-			}
-
-			if err := pl.evictByDrainingNodes(ctx, sourcePriority, sourceNodes, allTargetNodes); err != nil {
-				return &framework.Status{Err: err}
-			}
+		var allTargetNodes []*corev1.Node
+		for _, targetPriority := range sortedPriorities[i+1:] {
+			allTargetNodes = append(allTargetNodes, priorityNodes[targetPriority]...)
 		}
-	} else {
-		// BestEffort (default)
-		for i := 0; i < len(sortedPriorities)-1; i++ {
-			// todo：代码应该复用
-			sourcePriority := sortedPriorities[i]
-			targetPriorities := sortedPriorities[i+1:]
 
-			sourceNodes := priorityNodes[sourcePriority]
-			if len(sourceNodes) == 0 {
-				continue
-			}
-
-			var allTargetNodes []*corev1.Node
-			for _, targetPriority := range targetPriorities {
-				if nodes, exists := priorityNodes[targetPriority]; exists {
-					allTargetNodes = append(allTargetNodes, nodes...)
-				}
-			}
-			if len(allTargetNodes) == 0 {
-				continue
-			}
-
-			if err := pl.evictFromPriorityToTargets(ctx, sourcePriority, sourceNodes, allTargetNodes); err != nil {
-				return &framework.Status{Err: err}
-			}
+		if err := evict(ctx, sourcePriority, priorityNodes[sourcePriority], allTargetNodes); err != nil {
+			return &framework.Status{Err: err}
 		}
 	}
 

@@ -463,6 +463,42 @@ func Test_evictByDrainingNodes_and_processEvictions(t *testing.T) {
 	assert.True(t, st == nil || st.Err == nil)
 }
 
+func Test_processEvictions(t *testing.T) {
+	mkSel := func(k, v string) *metav1.LabelSelector {
+		return &metav1.LabelSelector{MatchLabels: map[string]string{k: v}}
+	}
+	evictionOrder := []deschedulerconfig.ResourcePriority{
+		{Name: "gold", NodeSelector: mkSel("tier", "gold")},
+		{Name: "silver", NodeSelector: mkSel("tier", "silver")},
+		{Name: "bronze", NodeSelector: mkSel("tier", "bronze")},
+	}
+	src := newNode("s1", map[string]string{"tier": "gold"}, 1000, 1<<30, 100)
+	tgt := newNode("t1", map[string]string{"tier": "silver"}, 1000, 1<<30, 100)
+	prioNodes := map[string][]*corev1.Node{"gold": {src}, "silver": {tgt}}
+
+	for _, mode := range []string{
+		deschedulerconfig.CustomPriorityEvictModeBestEffort,
+		deschedulerconfig.CustomPriorityEvictModeDrainNode,
+	} {
+		t.Run(mode, func(t *testing.T) {
+			lister := &podsLister{data: map[string][]*corev1.Pod{
+				"s1": {newPod("ns", "p1", "s1", 10, 10, nil)},
+				"t1": {},
+			}}
+			fh, rec := makeHandle(t, frameworkruntime.WithGetPodsAssignedToNodeFunc(lister.fn()))
+			cp := &CustomPriority{
+				handle:    fh,
+				args:      &deschedulerconfig.CustomPriorityArgs{EvictionOrder: evictionOrder, Mode: mode},
+				podFilter: func(p *corev1.Pod) bool { return true },
+			}
+
+			st := cp.processEvictions(context.TODO(), prioNodes)
+			assert.True(t, st == nil || st.Err == nil)
+			assert.Len(t, rec.evicted, 1)
+		})
+	}
+}
+
 // ---- Balance ----
 
 func Test_Balance(t *testing.T) {
